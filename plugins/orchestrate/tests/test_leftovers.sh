@@ -91,7 +91,7 @@ has "LEFT    $W/p2 (orchestrate/P-t2) ticket=P" "both of them"
 has "HOLDS   $W/a4 (orchestrate/L4) ticket=L4 landed -> 1 untracked: left.txt ;" "a landed tree with an untracked file holds it, named, with no command"
 has "HOLDS   $W/a4i (orchestrate/L4i) ticket=L4i landed -> 1 git-ignored: prod.plan ;" "a landed tree with an ignored file holds it, named"
 hasnt "$W/a5 " "an in-flight lane is not judged even when its change is on the base"
-has "HOLDS   $W/a6 (orchestrate/L6) ticket=L6 landed -> locked claude agent a6 (pid 1) (the operator's to release);" "a locked tree holds, and its lock is named"
+has "HOLDS   $W/a6 (orchestrate/L6) ticket=L6 landed -> locked claude agent a6 ?pid 1? (the operator's to release);" "a locked tree holds, and its lock is named"
 has "LEFT    $W/a7 (orchestrate/L7) ticket=L7 -> not all of it is on main" "a handed-over lane is left"
 has "LEFT    $W/a10 (orchestrate/L10) ticket=L10 -> its lane is open and it holds no change of its own yet" "a tree with no commits is left while its lane is open"
 has "LEFT    $W/a12 (orchestrate/L12) ticket=L12 -> its lane is open and its change is not on main" "a landed lane with a later commit is left"
@@ -224,3 +224,50 @@ rm -rf "${o:?}"
 # A partial clone is not judged: comparing content there would download it.
 git config remote.origin.promisor true 2>/dev/null || git config remote.x.promisor true
 out="$(bash "$R" leftovers 2>&1)"; has "partial clone" "a partial clone is not judged"
+
+# Names are shown, never trusted. A path, branch or file name that spells a shell command is
+# printed with the characters a shell acts on replaced, so pasting any line of the report into a
+# shell runs nothing a name spelled. A fresh repo: the names here are hostile on purpose.
+d="$(mktemp_repo)"; cd "$d"; d="$(pwd -P)"; git checkout -q -b main 2>/dev/null || git branch -m main
+echo base > f.txt; printf '*.plan\n' > .gitignore; git add f.txt .gitignore; git commit -qm init
+bash "$R" goal "names test" "" main >/dev/null; W="$d/.claude/worktrees"
+hb='h;id>PWNED2;x'; hd='g;touch PWNED1 #'
+git worktree add -q -b "$hb" "$W/$hd" main; ( cd "$W/$hd" && echo w > w1.txt && git add w1.txt && git commit -qm w )
+row "{\"ticket\":\"N1\",\"event\":\"dispatched\",\"persona\":\"implementer\",\"dispatch_id\":\"n1\",\"branch\":\"$hb\"}"
+row "{\"ticket\":\"N1\",\"event\":\"returned\",\"persona\":\"implementer\",\"status\":\"DONE\",\"branch\":\"$hb\"}"
+git merge -q --squash "$hb" >/dev/null && git commit -qm "squashed"
+lane N2 orchestrate/N2 n2; squash orchestrate/N2; echo x > "$W/n2/y;touch PWNED3;z"; echo x > "$W/n2/\$(touch PWNED4).plan"
+out="$(bash "$R" leftovers 2>&1)"
+has "DONE    $W/g?touch PWNED1 ? (h?id?PWNED2?x) ticket=N1 landed" "a tree and branch whose names spell commands are shown with those characters replaced"
+has "HOLDS   $W/n2 (orchestrate/N2) ticket=N2 landed -> 1 untracked: y?touch PWNED3?z ;1 git-ignored: ??touch PWNED4?.plan ;" "and so are the file names a holding tree lists"
+e="$(mktemp -d)"; printf '%s\n' "$out" | while IFS= read -r line; do
+  ( cd "$e" && bash -c "$line" ) >/dev/null 2>&1
+  command -v zsh >/dev/null 2>&1 && ( cd "$e" && zsh -f -c "$line" ) >/dev/null 2>&1
+done
+assert_eq "$(ls -A "$e")" "" "pasting each report line into a shell creates nothing"
+rm -rf "${e:?}"
+# Every kind of name the report shows, each spelling a command substitution, each on its own line.
+# The report's own text holds no "$" and no backtick, so one of either in the output is a raw name.
+land(){ git merge -q --squash "$1" >/dev/null && git commit -qm "$1 squashed"; }
+lane 'N$(t)3' orchestrate/N3 n3; land orchestrate/N3                                              # a ticket id
+lane N4 orchestrate/N4 n4; land orchestrate/N4; git worktree lock --reason 'r$(l)`l`' "$W/n4"      # a lock reason
+lane N5 orchestrate/N5 n5; land orchestrate/N5; ( cd "$W/n5" && git update-ref 'refs/worktree/k$(r)' HEAD )   # a ref of its own
+git worktree add -q -b orchestrate/N6 "$W/n6" main; ( cd "$W/n6" && echo a > 'm$(s).txt' && git add . && git commit -qm w )
+row '{"ticket":"N6","event":"returned","persona":"implementer","status":"DONE","branch":"orchestrate/N6"}'
+land orchestrate/N6; echo b > "$W/n6/m\$(s).txt"                                                    # an uncommitted change
+tix=.agents/runs/orchestrate/tickets
+lane N7 orchestrate/N7 n7; land orchestrate/N7; mkdir -p "$W/n7/$tix/N7"; echo r > "$W/n7/$tix/N7/r\$(x).md"   # a run file
+lane N8 orchestrate/N8 'n8$(d)'; row '{"ticket":"N9","event":"returned","persona":"implementer","status":"DONE","branch":"orchestrate/N8"}'   # two tickets, one branch
+raw(){ case "$out" in *'$'*|*'`'*) fail "$1 (got: $out)" ;; *) pass ;; esac; }
+out="$(bash "$R" leftovers 2>&1)"; raw "no name of any kind is printed raw"
+has "ticket=N??t?3 landed" "a ticket id is masked"; has "locked r??l??l? (the operator" "a lock reason is masked"
+has "refs/worktree/k??r?" "a ref name is masked"; has "m??s?.txt" "a changed file's name is masked"
+has "N7/r??x?.md" "a run file's name is masked"; has "n8??d? (orchestrate/N8) -> more than one ticket" "and the path on a line with no ticket"
+git branch 'm$(b)' main; bash "$R" goal "hostile base" "" 'm$(b)' >/dev/null
+out="$(bash "$R" leftovers 2>&1)"; raw "a base name is not printed raw"; has "judged against the local branch m??b?" "it is masked where the report names the base"
+has "is on m??b?" "and on each line that names it"
+bash "$R" goal "missing base" "" 'no$(b)' >/dev/null; out="$(bash "$R" leftovers 2>&1)"; raw "nor in the line that says the base is missing"; has "base no??b? is not a branch here" "which masks it too"
+# Settings git itself rejects: nothing is judged, and the line says git could not read the place.
+out="$(GIT_CONFIG_PARAMETERS=" 'a.b=c'" bash "$R" leftovers 2>&1)"
+has "git cannot read this place as a checkout" "git settings git rejects are named as the reason"; has "nothing judged" "and nothing is judged"
+hasnt "DONE" "least of all done"

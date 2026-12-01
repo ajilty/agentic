@@ -443,7 +443,7 @@ case "$cmd" in
               # change or a lock, each named.
               # LEFT: not done. The base is origin's as last fetched when there is an origin.
     [ $# -eq 0 ] || { echo "usage: ledger.sh leftovers (reports; removes nothing)" >&2; exit 64; }
-    git rev-parse --git-dir >/dev/null 2>&1 || { echo "LEFTOVERS: not a git checkout"; exit 0; }
+    git rev-parse --git-dir >/dev/null 2>&1 || { echo "LEFTOVERS: git cannot read this place as a checkout (it is not one, or git rejects its settings or environment): nothing judged"; exit 0; }
     # Reading must stay reading: no index refresh or index.lock in the trees it looks at (which
     # would also run the post-index-change hook), and no blob fetched on demand in a partial
     # clone. A partial clone is not judged at all: older git ignores the second setting.
@@ -462,9 +462,15 @@ case "$cmd" in
     [ -n "$base" ] || { echo "LEFTOVERS: no base branch known (no goal row names one, and origin/HEAD is not set): nothing judged"; exit 0; }
     case "$base" in -*) base_ok="" ;; *) base_ok=1 ;; esac
     { [ -n "$base_ok" ] && git check-ref-format --branch "$base" >/dev/null 2>&1; } || { echo "LEFTOVERS: the base on the board is not a branch name: nothing judged"; exit 0; }
-    if git remote get-url origin >/dev/null 2>&1; then baseref="refs/remotes/origin/$base"; basesay="origin/$base as last fetched (fetch first for a current answer)"
-    else baseref="refs/heads/$base"; basesay="the local branch $base"; fi
-    git rev-parse --verify -q "$baseref^{commit}" >/dev/null 2>&1 || { echo "LEFTOVERS: base $base is not a branch here: nothing judged"; exit 0; }
+    # Names are shown, never trusted: a path, branch, ticket or file name is printed with every
+    # character a shell would act on replaced by "?", so a report line pasted into a shell
+    # cannot run what a name spells. The exact path is git's to give (worktree list -z).
+    safef() { LC_ALL=C tr '\000-\011\013-\037\177;&|<>()$`\\"'"'"'*?[]{}!#~^' '?'; }
+    safe() { printf '%s' "$1" | safef; }
+    sbase="$(safe "$base")"
+    if git remote get-url origin >/dev/null 2>&1; then baseref="refs/remotes/origin/$base"; basesay="origin/$sbase as last fetched (fetch first for a current answer)"
+    else baseref="refs/heads/$base"; basesay="the local branch $sbase"; fi
+    git rev-parse --verify -q "$baseref^{commit}" >/dev/null 2>&1 || { echo "LEFTOVERS: base $sbase is not a branch here: nothing judged"; exit 0; }
     git worktree list --porcelain -z >/dev/null 2>&1 || { echo "LEFTOVERS: this git cannot list worktrees safely (needs git 2.36 or later): nothing judged"; exit 0; }
     # Paths are compared literally (a file may be named like pathspec magic) and from the top of
     # the checkout (the names git prints are top-relative, whatever folder the caller stands in).
@@ -517,12 +523,12 @@ case "$cmd" in
       case "$br" in *'|'*) continue ;; esac                     # "|" separates the board fields below
       kt="$(printf '%s\n' "$rows" | awk -F'|' -v b="$br" '$1 == "B" && $2 == b && !($3 in s) { s[$3] = 1; n++; t = $3 } END { if (n == 1) print t; else if (n > 1) print "|" }')"
       [ -n "$kt" ] || continue                                  # no row names it
-      [ "$kt" != "|" ] || { echo "LEFT    $wt ($br) -> more than one ticket names its branch"; nleft=$((nleft + 1)); continue; }
+      [ "$kt" != "|" ] || { echo "LEFT    $(safe "$wt") ($(safe "$br")) -> more than one ticket names its branch"; nleft=$((nleft + 1)); continue; }
       ts="$(printf '%s\n' "$rows" | awk -F'|' -v t="$kt" '$1 == "T" && $2 == t { print $3 "|" $4 }')"
       ev="${ts%%|*}"; st="${ts#*|}"
       [ "$ev" = dispatched ] && continue                        # in flight
       closed=""; case "$ev" in done) closed=1 ;; lane) [ "$st" = closed ] && closed=1 ;; esac
-      tag="$wt ($br) ticket=$kt"
+      tag="$(safe "$wt") ($(safe "$br")) ticket=$(safe "$kt")"
       tip="$(git rev-parse --verify -q "refs/heads/$br^{commit}" 2>/dev/null || true)"
       [ -n "$tip" ] && [ -d "$wt" ] || { echo "LEFT    $tag -> its folder or branch is missing"; nleft=$((nleft + 1)); continue; }
       why=""; own=1
@@ -530,15 +536,15 @@ case "$cmd" in
       elif [ -n "$closed" ] && [ -n "$(printf '%s\n' "$rows" | awk -F'|' -v b="$br" -v t="$kt" '$1 == "R" && $2 == b && $3 == t')" ]; then why=replaced
       fi
       if [ -z "$why" ]; then
-        if [ -n "$closed" ]; then echo "LEFT    $tag -> not all of it is on $base: waiting for its merge, handed over, or merged in another form"
+        if [ -n "$closed" ]; then echo "LEFT    $tag -> not all of it is on $sbase: waiting for its merge, handed over, or merged in another form"
         elif [ "$own" = 0 ]; then echo "LEFT    $tag -> its lane is open and it holds no change of its own yet"
-        else echo "LEFT    $tag -> its lane is open and its change is not on $base"; fi
+        else echo "LEFT    $tag -> its lane is open and its change is not on $sbase"; fi
         nleft=$((nleft + 1)); continue
       fi
       # What the tree holds beyond its commits: anything here is named, and no command is printed.
       hold=""
       sts="$(git -C "$wt" status --porcelain --untracked-files=no --ignore-submodules=none 2>/dev/null)" || hold="git status failed there;"
-      [ -z "$sts" ] || hold="$hold$(printf '%s\n' "$sts" | sed -n '1,3p' | tr '\n' ';')"
+      [ -z "$sts" ] || hold="$hold$(printf '%s\n' "$sts" | sed -n '1,3p' | safef | tr '\n' ';')"
       # Tracked files git was told not to look at (sparse checkout, assume-unchanged): one that
       # is on disk and differs from what git holds is an edit `status` cannot show.
       hid=0
@@ -555,20 +561,20 @@ case "$cmd" in
       for m in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG rebase-apply rebase-merge sequencer; do
         [ -n "$wgd" ] && [ ! -e "$wgd/$m" ] || { hold="${hold}an operation stopped midway, or its git dir cannot be read ($m);"; break; }
       done
-      res="$(git -C "$wt" ls-files --others -- "$tix" 2>/dev/null | sed -n '1,3p' | tr '\n' ' ' || true)"
+      res="$(git -C "$wt" ls-files --others -- "$tix" 2>/dev/null | sed -n '1,3p' | safef | tr '\n' ' ' || true)"
       [ -z "$res" ] || hold="${hold}run files, perhaps a result nobody stored (ledger.sh result stores one): $res;"
       unt="$(git -C "$wt" ls-files --others --exclude-standard --directory --no-empty-directory -- . ":(exclude)$tix" 2>/dev/null || true)"
-      [ -z "$unt" ] || hold="$hold$(printf '%s\n' "$unt" | wc -l | tr -d ' ') untracked: $(printf '%s\n' "$unt" | sed -n '1,3p' | tr '\n' ' ');"
+      [ -z "$unt" ] || hold="$hold$(printf '%s\n' "$unt" | wc -l | tr -d ' ') untracked: $(printf '%s\n' "$unt" | sed -n '1,3p' | safef | tr '\n' ' ');"
       igs="$(git -C "$wt" ls-files --others --ignored --exclude-standard --directory --no-empty-directory -- . ":(exclude)$tix" 2>/dev/null || true)"
-      [ -z "$igs" ] || hold="$hold$(printf '%s\n' "$igs" | wc -l | tr -d ' ') git-ignored: $(printf '%s\n' "$igs" | sed -n '1,3p' | tr '\n' ' ');"
-      wrefs="$(git -C "$wt" for-each-ref --format='%(refname)' refs/worktree refs/bisect refs/rewritten 2>/dev/null | sed -n '1,3p' | tr '\n' ' ' || true)"
+      [ -z "$igs" ] || hold="$hold$(printf '%s\n' "$igs" | wc -l | tr -d ' ') git-ignored: $(printf '%s\n' "$igs" | sed -n '1,3p' | safef | tr '\n' ' ');"
+      wrefs="$(git -C "$wt" for-each-ref --format='%(refname)' refs/worktree refs/bisect refs/rewritten 2>/dev/null | sed -n '1,3p' | safef | tr '\n' ' ' || true)"
       [ -z "$wrefs" ] || hold="${hold}refs of its own that go with it: $wrefs;"
-      [ -z "$locked" ] || hold="${hold}locked${locked#locked} (the operator's to release);"
+      [ -z "$locked" ] || hold="${hold}locked$(safe "${locked#locked}") (the operator's to release);"
       case "$(pwd -P)/" in "$wt"/*) hold="${hold}you are standing in it;" ;; esac
       if [ -n "$hold" ]; then echo "HOLDS   $tag $why -> $hold look before anyone removes it"; nhold=$((nhold + 1)); continue; fi
       # No command is printed: the line says what was judged, and the footer how to act on it.
-      if [ "$why" = landed ]; then echo "DONE    $tag landed -> everything it changed is on $base; its branch was at $tip when judged"
-      else echo "DONE    $tag replaced -> a later round took its place; its branch is not on $base, so the branch stays"; fi
+      if [ "$why" = landed ]; then echo "DONE    $tag landed -> everything it changed is on $sbase; its branch was at $tip when judged"
+      else echo "DONE    $tag replaced -> a later round took its place; its branch is not on $sbase, so the branch stays"; fi
       ndone=$((ndone + 1))
     done < <(git worktree list --porcelain -z 2>/dev/null | tr '\n\0' '\002\n' | awk '
       function out() { if (n > 1 && p != "") print p "\037" b "\037" l }
