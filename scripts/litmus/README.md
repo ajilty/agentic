@@ -34,6 +34,9 @@ python3 scripts/litmus/litmus.py compare \
 - `--draw <name>`: a fresh sample. Without it, a repeat of the same comparison
   is answered from the cache and costs nothing; it is the same result, not a
   second measurement.
+- `--unclear`: also ask each answer which words of its instructions it found
+  ambiguous, and count agreement per case. Reported beside the verdict, never
+  part of it; see "Asking what was unclear".
 - `--reuse-old`: when the old wording was already sampled (same draw, cases,
   model, effort and Claude Code version), let those answers stand and ask only
   the new wording, about half the cost. The two halves of such a pair were
@@ -73,6 +76,30 @@ On identical files, the chance that any case is flagged better or worse is at
 most 5% per comparison. `judge.py` computes that exactly for its stopping rule
 and the tests pin it. It assumes one session's answer does not depend on
 another's; only same-file comparisons on real runs can show that.
+
+### Asking what was unclear
+
+A case can hold while every answer hesitates over the same words. `--unclear`
+adds one field to the reply each session is asked for: the words of its
+instructions it found ambiguous for this choice, copied exactly, or nothing.
+After the run, each case's notes are counted per side, notes naming the same
+words together: one holds the other's words, whole and in order, or most of
+their words overlap. Each note joins the first group it fits, so the grouping is rough and
+can shift with the order of the answers; it is meant for reading. A note that
+only says "none" or "n/a" counts as naming nothing. `summary.json` then carries, for each row, `unclear.old`
+and `unclear.new`: how many counted answers there were, how many named
+something, and the three most named wordings with their counts and whether the
+words occur in that side's file. A case where one wording was named by half or
+more of the answers under the new file (and at least three) is listed in
+`cases_flagged_unclear` and printed under the table.
+
+This never changes a verdict or an exit code. It is a pointer to wording worth
+rereading, not a measurement: a model asked what was unclear may name something
+to be helpful, and a model that names nothing may still have guessed. The extra
+field also changes the question, so answers asked with `--unclear` are stored
+apart and never mixed with answers asked without it; a comparison of record
+and its rerun should both use it or both not. Only answers that were counted
+in a pair have their notes counted. Not yet tried against a real model.
 
 ### How often each verdict is reachable
 
