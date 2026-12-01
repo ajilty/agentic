@@ -131,6 +131,11 @@ reads it.
   each ends within its time limit. The table and the summary of a stopped run
   count every pair that was asked in full, up to the moment it stopped; a
   pair that was cut off by the stop is neither counted nor shown as void.
+  A stopped `probe` likewise shows every session that ran and writes its
+  summary. Ctrl-C reaches a run only when its shell passes it on: started as a
+  background job of a script (`litmus ... &` in a non-interactive shell), a
+  run is handed the interrupt signal already ignored. Stop such a run with
+  `kill` (the termination signal), which is handled the same way.
 
 This is not an operating-system boundary: a session runs as you, with the
 network up, and the tool-refusing hook is all that stands between it and your
