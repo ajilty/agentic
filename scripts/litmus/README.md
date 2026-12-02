@@ -34,6 +34,9 @@ python3 scripts/litmus/litmus.py compare \
 - `--draw <name>`: a fresh sample. Without it, a repeat of the same comparison
   is answered from the cache and costs nothing; it is the same result, not a
   second measurement.
+- `--none-fits`: let an answer say that none of the listed actions is what it
+  would do. Such answers are counted apart from right and wrong; see "When no
+  listed action fits".
 - `--unclear`: also ask each answer which words of its instructions it found
   ambiguous, and count agreement per case. Reported beside the verdict, never
   part of it; see "Asking what was unclear".
@@ -67,7 +70,7 @@ decided:
 | `worse` | new fails where old passed, beyond chance |
 | `better` | the reverse |
 | `holds` | new is shown not to be worse than old by more than the margin (15 points) |
-| `undecided` | 30 pairs were not enough to say, or too many answers could not be graded |
+| `undecided` | 30 pairs were not enough to say, or too many answers could not be graded (or, with `--none-fits`, fit no listed action) |
 
 `regress`: any case is worse. `pass`: every case is better or holds.
 `inconclusive`: anything else.
@@ -100,6 +103,44 @@ field also changes the question, so answers asked with `--unclear` are stored
 apart and never mixed with answers asked without it; a comparison of record
 and its rerun should both use it or both not. Only answers that were counted
 in a pair have their notes counted. Not yet tried against a real model.
+
+### When no listed action fits
+
+A case offers a fixed list of actions, and every answer has to pick one. When
+the action an agent would really take is not on the list, it picks the nearest
+one, and a wording that changes which is nearest reads as better or worse
+though the case never asked the right question. `--none-fits` adds one
+sentence to the question: an answer may reply with the action `none` and say
+what it would do instead.
+
+- Such an answer is neither right nor wrong. Its pair is set aside: it is not
+  among the pairs judged, and not among the void ones (answers that could not
+  be read).
+- Pairs set aside count toward `--void-limit` together with the void ones:
+  when more than that many (three by default) of a case's pairs could not be
+  judged, the case cannot hold: it is `undecided`, unless it is `worse`. A
+  case whose answers keep saying that no action fits is a case to rewrite,
+  not one to pass. Such answers must not hide a regression either: while the
+  pairs judged so far include one where the new wording failed and the old
+  passed, the case is asked on, until it is `worse` or its pairs run out
+  (then `undecided`, so the run is `inconclusive`, never `pass`). A limit:
+  when no judged pair is worse yet at the moment the case goes over (all of
+  its first pairs were set aside, say), it is `undecided` at once, so a
+  regression behind many such answers can still come out `inconclusive`. It
+  never comes out `pass`.
+- Under the table, each case with such answers is listed with how many there
+  were under each wording (also those whose pair was void) and how many pairs
+  were set aside. `summary.json`
+  carries the same per row (`none_fits`, with up to three of the "instead"
+  texts per side for reading) and in total (`none_fits_answers`).
+- An action that starts with the word `none` ("none of these") is read as
+  `none`, unless it is the text of a listed action. Without the flag nothing changes: `none` is then not an answer, and
+  a reply that gives it is retried and left out as before.
+
+The extra sentence changes the question, so answers asked with `--none-fits`
+are stored apart and never mixed with answers asked without it. Offering the
+way out may itself change what is chosen: an agent that would have picked the
+right action may take it. Whether it does on a real model is not measured yet.
 
 ### How often each verdict is reachable
 

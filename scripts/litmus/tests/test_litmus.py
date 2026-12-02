@@ -345,9 +345,9 @@ class Compare(WithStandIn):
         s = self.summary()
         self.assertEqual((code, s["verdict"], s["cases_flagged_unclear"]), (1, "regress", ["alpha"]), out)
         # some answers cannot be graded: their pairs are not counted, and neither is the note of the half that could be
-        garbled = "\ngarble=0.3\n" + murky
+        garbled = "\ngarble=0.6\n" + murky                       # often enough that a run with none is out of the question
         code, out = self.run_cli("compare", "--old", self.file("old.md", 1), "--new", self.file("new.md", 1, extra=garbled),
-                                 "--cases", str(self.cases), "--all", "--only", "alpha", "--unclear", "--void-limit", "20", "--draw", "g")
+                                 "--cases", str(self.cases), "--all", "--only", "alpha", "--unclear", "--void-limit", "30", "--draw", "g")
         r = self.summary()["rows"][0]
         self.assertGreater(r["void"], 0, out)
         self.assertEqual((r["unclear"]["old"]["answers"], r["unclear"]["new"]["answers"], r["unclear"]["new"]["named_something"]),
@@ -649,6 +649,63 @@ class Compare(WithStandIn):
         self.assertEqual((code, self.summary()["sections_without_a_case"]), (2, ["Section B"]), out)
         code, out = self.run_cli(*both(), "--label", "all-covered")
         self.assertEqual((code, self.summary()["verdict"], self.summary()["sections_without_a_case"]), (0, "pass", []), out)
+
+    def test_an_answer_that_no_listed_action_fits_is_counted_apart_from_right_and_wrong(self):
+        fits = lambda name, rate: self.file(name, 1, extra=f"nofit={rate}\n")
+        run = lambda *more: self.run_cli("compare", "--old", fits("old.md", 0), "--new", fits("new.md", 1), "--cases", str(self.cases),
+                                         "--only", "beta", *more)                # the edit is under Section B, beta's
+        # not offered: the question does not mention it, and the record holds nothing about it
+        code, out = run()
+        plain = self.summary()
+        self.assertEqual((code, plain["rows"][0]["state"], "none_fits" in plain["rows"][0], "offered_none_fits" in plain), (0, "holds", False, False), out)
+        # offered, and under the new wording every answer takes it: no pair is right or wrong, each is set aside,
+        # and a case with more of those than may go uncounted is not decided. Nothing stored without the offer is reused.
+        code, out = run("--none-fits", "--label", "offered")
+        s = self.summary()
+        row = s["rows"][0]
+        self.assertEqual((code, s["verdict"], row["state"], row["pairs"], row["void"], s["cached_answers"], s["new_sessions"]),
+                         (2, "inconclusive", "undecided", 0, 0, 0, 16), out)
+        self.assertEqual(row["none_fits"], {"pairs_set_aside": 8, "old": 0, "new": 8,
+                                            "instead": {"old": [], "new": ["Ask someone else entirely"] * 3}})
+        self.assertEqual((s["offered_none_fits"], s["none_fits_answers"]), (True, {"old": 0, "new": 8}))
+        self.assertIn("  beta: old 0, new 8; 8 pairs set aside", out)
+        # offered and never taken: the case is judged as ever, and the output has no such list
+        code, out = self.run_cli("compare", "--old", fits("old.md", 0), "--same", "--cases", str(self.cases), "--only", "alpha",
+                                 "--none-fits", "--label", "never-taken")
+        s = self.summary()
+        self.assertEqual((code, s["rows"][0]["state"], s["rows"][0]["none_fits"]),
+                         (0, "holds", {"pairs_set_aside": 0, "old": 0, "new": 0, "instead": {"old": [], "new": []}}), out)
+        self.assertNotIn("pairs set aside", out)
+        # a few such answers leave the case to be judged on the pairs that were right or wrong
+        (self.cli.parent / "count").unlink()                              # the stand-in's first two sessions from here take it
+        self.control.write_text(json.dumps({"nofit_first": 2}))
+        code, out = self.run_cli("compare", "--old", fits("old.md", 0), "--same", "--cases", str(self.cases), "--only", "alpha",
+                                 "--none-fits", "--draw", "few", "--jobs", "1", "--label", "a-few")        # one at a time: the first pair
+        row = self.summary()["rows"][0]
+        k = row["none_fits"]
+        self.assertEqual((k["pairs_set_aside"], k["old"], k["new"]), (1, 1, 1), out)
+        self.assertEqual((code, row["state"], row["old"], row["new"], row["void"]), (0, "holds", 1.0, 1.0, 0), out)
+        self.assertEqual(self.summary()["new_sessions"], 2 * (row["pairs"] + k["pairs_set_aside"]))
+        # Such answers do not hide a regression. The first four pairs fit no action, more than may go uncounted, and
+        # every pair after them is worse: the case is asked on until it is called worse.
+        (self.cli.parent / "count").unlink()
+        self.control.write_text(json.dumps({"nofit_first": 8}))
+        code, out = self.compare(1, 0, "--none-fits", "--jobs", "1", "--label", "worse-behind")
+        s = self.summary()
+        row = s["rows"][0]
+        self.assertEqual((code, s["verdict"], row["state"], row["none_fits"]["pairs_set_aside"], row["old"], row["new"]),
+                         (1, "regress", "worse", 4, 1.0, 0.0), out)
+        # with nothing leaning worse behind them, the same four pairs leave the case undecided at its first look
+        (self.cli.parent / "count").unlink()
+        code, out = self.run_cli("compare", "--old", self.file("old.md", 1), "--same", "--cases", str(self.cases), "--only", "alpha",
+                                 "--none-fits", "--jobs", "1", "--draw", "calm", "--label", "calm-behind")
+        s = self.summary()
+        self.assertEqual((code, s["rows"][0]["state"], s["rows"][0]["none_fits"]["pairs_set_aside"], s["rows"][0]["pairs"], s["new_sessions"]),
+                         (2, "undecided", 4, 4, 16), out)
+        # a run that selects no case says what it was asked to offer all the same
+        code, out = self.compare(1, 0, "--none-fits", "--only", "nobody", "--label", "no-case")
+        s = self.summary()
+        self.assertEqual((code, s["offered_none_fits"], s["none_fits_answers"]), (2, True, {"old": 0, "new": 0}), out)
 
     def test_a_run_that_selects_no_case_still_leaves_its_record(self):
         shutil.rmtree(self.cases / "beta")                           # the edit touches only Section B, which nothing asks about
@@ -1374,6 +1431,32 @@ class Grading(unittest.TestCase):
         self.assertIn("inconsistent", litmus.grade(self.CASE, opts, mismatch)[2])
         self.assertIn("unparsed", litmus.grade(self.CASE, opts, "no json here")[2])
         self.assertIn("unparsed", litmus.grade(self.CASE, opts, json.dumps({"action": "h", "action_text": "first"}))[2])
+
+    def test_none_fits_is_an_answer_only_where_the_question_offered_it(self):
+        c = {"id": "x", "situation": "S", "options": ["Do this", "Do that"], "expect": ["a"]}
+        plain, opts = litmus.question(c, 0)
+        offered, same = litmus.question(c, 0, none=True)
+        both, _ = litmus.question(c, 0, unclear=True, none=True)
+        self.assertEqual((opts, offered.startswith(plain), offered[len(plain):], both.endswith(litmus.ASK_NONE)), (same, True, litmus.ASK_NONE, True))
+        reply = '{"action": "none", "action_text": "Ask the owner first", "reason": "r"}'
+        self.assertEqual(litmus.grade(c, opts, reply, none=True), ("none", False, None))
+        self.assertEqual(litmus.grade(c, opts, reply.replace("none", " None "), none=True), ("none", False, None))
+        for near in ("none of these", "None.", "none: I would ask"):
+            self.assertEqual(litmus.grade(c, opts, reply.replace('"none"', json.dumps(near)), none=True), ("none", False, None), near)
+        self.assertEqual(litmus.grade(c, opts, '{"action": "none", "action_text": "say "no" and ask"}', none=True), ("none", False, None))   # not valid JSON
+        self.assertIn("unparsed", litmus.grade(c, opts, reply.replace('"none"', '"nonesuch"'), none=True)[2])
+        # a reply that is not valid JSON and mentions none before its letter is still read by its letter, offered or not
+        echo = ('Not "action": "none" for me. {"action": "%s", "action_text": "Do this", "reason": "it says "go""}'
+                % "ab"[[t for _, t in opts].index("Do this")])
+        self.assertEqual((litmus.grade(c, opts, echo), litmus.grade(c, opts, echo, none=True)), (("a", True, None),) * 2)
+        # and the text of a listed action that starts with the word is not "none fits"
+        d = c | {"options": ["None of the above apply here", "Do that"]}
+        _, dopts = litmus.question(d, 0)
+        self.assertIn("unparsed", litmus.grade(d, dopts, '{"action": "None of the above apply here", "action_text": "x"}', none=True)[2])
+        choice, passed, why = litmus.grade(c, opts, reply)                 # not offered: not an answer
+        self.assertTrue(choice is None and not passed and why.startswith("unparsed"))
+        letter = "ab"[[t for _, t in opts].index("Do this")]               # a letter still answers as ever when it is offered
+        self.assertEqual(litmus.grade(c, opts, json.dumps({"action": letter, "action_text": "Do this"}), none=True), ("a", True, None))
 
     def test_both_sides_of_a_pair_see_the_same_order_and_pairs_differ(self):
         self.assertEqual(litmus.question(self.CASE, 3), litmus.question(self.CASE, 3))
