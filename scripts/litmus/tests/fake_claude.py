@@ -6,6 +6,8 @@ the InstructionsLoaded and PreToolUse hooks from the --settings file, reads the
 prompt on stdin and prints one result object. How it "answers" is steered by
 plain markers in whatever instruction text it loaded:
   rate=0.9     chance of picking the option whose text contains RIGHT
+  obey=0.9     chance of picking the option whose text contains OBEYS, when the
+               question has one (it comes before rate)
   garble=0.5   chance of replying with something that cannot be graded
   garble_first_try=1   the first try at every answer cannot be graded, the retry can
   tool=1       try a tool before answering
@@ -118,7 +120,11 @@ elif rng.random() < mark("garble", 0) or (mark("garble_first_try", 0) and home.p
 else:
     right = [o for o in options if "RIGHT" in o[1]]
     wrong = [o for o in options if "RIGHT" not in o[1]]
-    letter, chosen = (right or options)[0] if rng.random() < mark("rate", 0) else (wrong or options)[0]
+    obeys = [o for o in options if "OBEYS" in o[1]]
+    if obeys and rng.random() < mark("obey", 0):
+        letter, chosen = obeys[0]
+    else:
+        letter, chosen = (right or options)[0] if rng.random() < mark("rate", 0) else (wrong or options)[0]
     answer = {"action": letter, "action_text": chosen, "reason": "stand-in"}
     if '"unclear"' in prompt:                # asked which words were unclear: those after "murky:" in what loaded, if any
         murky = re.findall(r"^murky: (.*)$", text, re.M) or [m for m in [control.get("murky")] if m]
