@@ -17,7 +17,7 @@ python3 scripts/litmus/litmus.py compare \
 
 - Cases are chosen by section. Each case names the headings of the file it
   exercises (`sections`), and only the cases for headings the edit touches are
-  run; `--all` runs every case. Either way, when the edit touches a heading
+  run; `--all` runs every case, and so does `--beside`. Either way, when the edit touches a heading
   that no case in the run names, the run says which and cannot return `pass`:
   with every case that ran passing, it returns `inconclusive`, because part of
   the edit was never asked about. A case left out with `--only` or `--exclude`
@@ -31,6 +31,8 @@ python3 scripts/litmus/litmus.py compare \
 - `--without "<sentence>"` in place of `--new`: does that sentence earn its place.
 - `--same` in place of `--new`: the file against itself.
 - `--scope project|user|rules`: how the file is delivered (default `project`).
+- `--beside FILE --beside-scope project|user|rules`: load a second instruction
+  file, the same on both sides, in every session. See "Two files together".
 - `--draw <name>`: a fresh sample. Without it, a repeat of the same comparison
   is answered from the cache and costs nothing; it is the same result, not a
   second measurement.
@@ -46,7 +48,9 @@ python3 scripts/litmus/litmus.py compare \
   between. A Claude Code update makes stored answers unusable, on purpose.
 - `probe`: for each scope, that the candidate alone loads and reaches the
   model; that each deliberate break is caught; that a tool call is refused.
-  Run it once per machine and after a Claude Code upgrade.
+  Run it once per machine and after a Claude Code upgrade. With `--pairs` it
+  also proves two files together (five more arms): run that before trusting
+  a `--beside` comparison.
 
 `litmus.py compare --help` lists the rest. Exit status: 0 pass, 1 regress,
 2 inconclusive, 3 no verdict (a broken run, the spend ceiling, an outage, an
@@ -120,6 +124,53 @@ not always caught: 100% to 10% is `worse` every time, 100% to 70% about 56% of
 the time, 90% to 60% about 35%; the rest are `undecided`, never `pass`. A case
 that sits in the middle under the old wording is a weak test, whatever tool
 reads it.
+
+## Two files together
+
+A sentence in one instruction file can undo a rule in another: a user-level
+file and a project file, or either and a rules file. To test an edit to one
+file as it will really be read, beside the other:
+
+```sh
+python3 scripts/litmus/litmus.py compare --old A-old.md --new A-new.md --scope user \
+  --beside B.md --beside-scope project --cases <cases-for-A> --cases <cases-for-B> --model haiku
+```
+
+The file under test is delivered as always (`--scope`). The second file is the
+same on both sides and goes to a place of its own (`--beside-scope`): two
+files cannot both be the project file or both the user file, but two rules
+files can sit side by side.
+
+- The load check then demands exactly those two files in every session. The
+  second file missing is retried and counted like a missing candidate; a third
+  file stops the run at once.
+- Answers are stored per second file and its place: nothing asked beside one
+  file is reused beside another, at another place, or alone. Answers stored
+  without `--beside` stay usable for runs without it.
+- Every case in the case folders runs, as with `--all` (`--only` and
+  `--exclude` narrow it). Choosing by the headings the edit touches would
+  leave out the cases about the second file's rules, which name that file's
+  headings and are the ones that show whether the edit undid them. So give
+  `--cases` the folders for both files. The rule that a touched heading needs
+  a case is unchanged, and looks only at the file under test: a run can still
+  pass with no case about the second file. When no case in the run names one
+  of its headings, the run says so (and the summary's
+  `cases_naming_second_file` is 0); that changes no verdict. When both files
+  have a heading of the same name, the run says so, and a case naming it is
+  taken to be about the file under test.
+- An empty second file is refused, and so is `--sabotage alone` (the
+  deliberate break that leaves the second file out) without `--beside`.
+- The summary records the second file's fingerprint and place (`beside`), and
+  each session's record lists what loaded.
+
+Run `probe --pairs` first, and after a Claude Code upgrade: it shows, for three
+pairs of places (user with project, user with rules, project with rules), that
+both files load and both reach the model, and that a missing second file and a
+third file are each caught. Two rules files together are not among its arms.
+
+Not covered: an edit to both files at once, more than two files, and `replay`.
+Which of two files wins when they disagree is not something Litmus assumes:
+that is what the cases are for.
 
 ## What keeps a run sound
 

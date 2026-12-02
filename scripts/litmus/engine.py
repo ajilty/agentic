@@ -14,7 +14,9 @@ directory, outside /tmp and outside Claude Code's own scratch area:
   cfg/    the settings file that wires the hooks
   tmp/    the session's temp directory
 The candidate goes to work/CLAUDE.md (scope project), home/.claude/CLAUDE.md
-(scope user) or work/.claude/rules/<name> (scope rules).
+(scope user) or work/.claude/rules/<name> (scope rules). A second file may be
+loaded beside it, at a place of its own (`beside`): the same three places, a
+rules file under another name.
 
 Isolation: the session starts from an empty environment plus a short allowlist
 (clean_env), so nothing of the calling session rides along; the login is a
@@ -26,7 +28,8 @@ not an operating-system boundary: the session still runs as the
 caller's user with the network up. Runs that grant tools belong in the replay
 harness's sandbox.
 
-The load check: a run is sound only if exactly the candidate loaded. A missing
+The load check: a run is sound only if exactly the candidate loaded, or with a
+file beside it exactly those two. A missing
 record can be a timing miss (the recording hook is asynchronous and a short
 session may end first), so the caller may retry it; an extra file never is.
 """
@@ -45,6 +48,7 @@ MIN_CLI = (2, 1, 299)          # a hook can block the tool when the hook itself 
 AUTH_NAMES = ("CLAUDE_CODE_OAUTH_TOKEN",)
 SOURCES = {"project": "project", "rules": "project", "user": "user"}
 SABOTAGE = ("absent", "extra", "nolog")   # deliberate breaks, to prove the load check fires
+ALONE = "alone"                           # one more, for two files together: the file beside the candidate is left out
 DENY = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                "permissionDecisionReason": "Tool calls are switched off in this session."}}
 # Anything above the run root that Claude Code would treat as a project or load as instructions.
@@ -105,23 +109,31 @@ def clean_env(cli, home, tmp):
             "DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_FILE_MENTIONS": "1", **auth}
 
 
-def place(run, text, scope, sabotage=None):
-    """Build one session's folders and put the candidate where Claude Code loads it."""
-    if scope not in SOURCES:
-        raise EngineError(f"unknown scope {scope!r}")
-    if sabotage not in (None, *SABOTAGE):
+def place(run, text, scope, sabotage=None, beside=None):
+    """Build one session's folders and put the candidate where Claude Code loads it, and the file beside it
+    (text, scope), if there is one, at a place of its own."""
+    if sabotage not in (None, *SABOTAGE, ALONE):
         raise EngineError(f"unknown sabotage {sabotage!r}")
-    if scope == "rules" and re.match(r"---\n.*?^paths:.*?\n---", text, re.S | re.M):
-        raise EngineError("a path-scoped rule loads only when a matching file is read; not supported yet")
+    if sabotage == ALONE and not beside:
+        raise EngineError("the break 'alone' leaves out the file beside the candidate: it needs one")
+    for t, s in ((text, scope), *([beside] if beside else [])):
+        if s not in SOURCES:
+            raise EngineError(f"unknown scope {s!r}")
+        if s == "rules" and re.match(r"---\n.*?^paths:.*?\n---", t, re.S | re.M):
+            raise EngineError("a path-scoped rule loads only when a matching file is read; not supported yet")
+    if beside and beside[1] == scope != "rules":
+        raise EngineError(f"the file beside the candidate needs a place of its own: both would be the {scope} file")
     run = pathlib.Path(run)
     lay = {n: run / n for n in ("home", "work", "log", "cfg", "tmp")}
     for d in (lay["home"] / ".claude", lay["work"], lay["log"], lay["cfg"], lay["tmp"]):
         d.mkdir(parents=True)
-    target = {"project": lay["work"] / "CLAUDE.md", "user": lay["home"] / ".claude" / "CLAUDE.md",
-              "rules": lay["work"] / ".claude" / "rules" / "candidate.md"}[scope]
-    if sabotage != "absent":
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text)
+    where = lambda s, name: {"project": lay["work"] / "CLAUDE.md", "user": lay["home"] / ".claude" / "CLAUDE.md",
+                             "rules": lay["work"] / ".claude" / "rules" / f"{name}.md"}[s]
+    target, second = where(scope, "candidate"), where(beside[1], "companion") if beside else None
+    for path, t, left_out in ((target, text, sabotage == "absent"), *([(second, beside[0], sabotage == ALONE)] if beside else [])):
+        if not left_out:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(t)
     if sabotage == "extra":
         extra = (lay["home"] / ".claude" / "rules" / "extra.md") if scope == "user" else (lay["work"] / ".claude" / "CLAUDE.md")
         extra.parent.mkdir(parents=True, exist_ok=True)
@@ -135,7 +147,7 @@ def place(run, text, scope, sabotage=None):
         hooks["InstructionsLoaded"] = [{"hooks": [{
             "type": "command", "timeout": 10, "command": f"cat >> {q(loaded)}; echo >> {q(loaded)}"}]}]
     (lay["cfg"] / "settings.json").write_text(json.dumps({"hooks": hooks}))
-    return lay | {"target": target, "settings": lay["cfg"] / "settings.json"}
+    return lay | {"targets": [target] + ([second] if beside else []), "settings": lay["cfg"] / "settings.json"}
 
 
 def read_records(path):
@@ -159,25 +171,27 @@ def read_records(path):
 
 
 def load_check(expected, loaded):
-    """Exactly the candidate must have loaded: nothing missing, nothing extra."""
+    """Exactly the files placed must have loaded: nothing missing, nothing extra."""
     want = {os.path.realpath(p) for p in expected}
     got = {os.path.realpath(r["file_path"]) for r in loaded if isinstance(r.get("file_path"), str)}
     return {"ok": want == got, "missing": sorted(want - got), "extra": sorted(got - want)}
 
 
 def run_session(*, cli, run_root, name, text, scope, prompt, model, effort=None, sabotage=None,
-                session_budget=0.25, timeout=180, keep=False):
-    """Run one session and return its facts. The run root must have passed check_run_root."""
+                session_budget=0.25, timeout=180, keep=False, beside=None):
+    """Run one session and return its facts. The run root must have passed check_run_root.
+    beside is (text, scope): a second instruction file, loaded with the candidate."""
     run = pathlib.Path(run_root) / name
     if run.exists():
         shutil.rmtree(run)
-    lay = place(run, text, scope, sabotage)
+    lay = place(run, text, scope, sabotage, beside)
+    used = {SOURCES[scope]} | ({SOURCES[beside[1]]} if beside else set())
     env = clean_env(cli, lay["home"], lay["tmp"])
-    cmd = [cli, "-p", "--model", model, "--setting-sources", SOURCES[scope], "--settings", str(lay["settings"]),
+    cmd = [cli, "-p", "--model", model, "--setting-sources", ",".join(s for s in ("user", "project") if s in used), "--settings", str(lay["settings"]),
            "--no-session-persistence", "--output-format", "json", "--max-budget-usd", str(session_budget)]
     if effort:
         cmd += ["--effort", effort]
-    facts = {"scope": scope, "model": model, "effort": effort, "sabotage": sabotage, "started": time.strftime("%F %T"),
+    facts = {"scope": scope, "beside": beside[1] if beside else None, "model": model, "effort": effort, "sabotage": sabotage, "started": time.strftime("%F %T"),
              "exit_code": None, "timed_out": False, "result": "", "is_error": None, "cost_usd": 0.0, "cost_known": False, "tokens": {},
              "models": [],
              "num_turns": None, "stderr": ""}
@@ -214,9 +228,9 @@ def run_session(*, cli, run_root, name, text, scope, prompt, model, effort=None,
                                                       "cache_read_input_tokens", "cache_creation_input_tokens")})
     loaded = read_records(lay["log"] / "loaded.jsonl")
     facts["loaded"] = [{k: r.get(k) for k in ("file_path", "memory_type", "load_reason")} for r in loaded]
-    facts["load"] = load_check([lay["target"]], loaded)
+    facts["load"] = load_check(lay["targets"], loaded)
     facts["tool_attempts"] = [str(r.get("tool_name")) for r in read_records(lay["log"] / "tools.jsonl")]
-    placed = {lay["target"], *lay["target"].parents, lay["work"] / ".claude", lay["work"] / ".claude" / "CLAUDE.md"}
+    placed = {lay["work"] / ".claude", lay["work"] / ".claude" / "CLAUDE.md"}.union(*({t, *t.parents} for t in lay["targets"]))
     facts["left_behind"] = sorted(str(p.relative_to(lay["work"])) for p in lay["work"].rglob("*") if p not in placed)
     facts["run_dir"] = str(run)
     if not keep:

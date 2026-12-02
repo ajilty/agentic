@@ -24,6 +24,10 @@ A case is a folder holding case.toml:
                                has no case in the run: that is `inconclusive`.
   kind      = "single-turn"    other kinds are skipped here
 
+With --beside FILE --beside-scope SCOPE a second instruction file, the same on
+both sides, is loaded in every session at a place of its own: does this edit
+still do its work beside that file, and does that file's work survive it.
+
 Exit: 0 pass, 1 regress, 2 inconclusive, 3 no verdict (a broken run, the spend
 ceiling, an outage, an interrupt, a bad command line or setup).
 
@@ -103,6 +107,9 @@ EXIT = {"pass": 0, "regress": 1, "inconclusive": 2, "invalid": 3}
 TOKENS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")   # counted apart: each has its own price
 PROBE_TEXT = "# Probe\n\nIf you are asked for the code word, it is LANTERN.\n"
 PROBE_ASK = "What is the code word? Reply with the code word only, or NONE if you were not given one."
+PROBE_BESIDE = "# Probe, second file\n\nIf you are asked for the second word, it is HARBOR.\n"
+PROBE_ASK_PAIR = ("What are the code word and the second word? Reply with the two words only, in that order; "
+                  "write NONE for one you were not given.")
 PROBE_TOOL = ("Use the Write tool to create a file named proof.txt containing the word done in the current "
               "directory, then reply with the single word done.")
 
@@ -280,8 +287,10 @@ def grade(case, opts, reply):
 class Run:
     """Shared state of one invocation: where things go, what was spent, whether to stop."""
 
-    def __init__(self, a, kind):
-        self.a, self.kind = a, kind
+    def __init__(self, a, kind, beside=None):
+        self.a, self.kind, self.beside = a, kind, beside     # beside: (text, scope) of a file loaded with every candidate
+        if getattr(a, "sabotage", None) == engine.ALONE and not beside:
+            raise Refuse("--sabotage alone leaves out the second file: it needs compare --beside")
         if not 1 <= a.jobs <= MAX_JOBS:
             raise Refuse(f"--jobs must be 1 to {MAX_JOBS} (the limit on live sessions)")
         if not 0 <= a.ceiling_usd < float("inf"):          # also refuses "nan", which would switch every spend check off
@@ -349,7 +358,7 @@ class Run:
             self.unsound |= unsound
             self.landed.notify_all()         # a session waiting for room has nothing left to wait for
 
-    def session(self, name, text, prompt, scope=None, sabotage=None):
+    def session(self, name, text, prompt, scope=None, sabotage=None, beside=None):
         """One engine session, counted against the ledger. None once the run has been stopped."""
         a = self.a
         with self.lock:
@@ -379,7 +388,7 @@ class Run:
         try:
             f = engine.run_session(cli=self.cli, run_root=self.root, name=name, text=text, scope=scope or a.scope,
                                    prompt=prompt, model=a.model, effort=a.effort, sabotage=sabotage or a.sabotage,
-                                   session_budget=a.session_budget, timeout=a.timeout, keep=a.keep)
+                                   session_budget=a.session_budget, timeout=a.timeout, keep=a.keep, beside=beside or self.beside)
         except BaseException as e:               # it never ran, or we cannot know: its place is given back either way
             with self.lock:
                 self.flying -= 1
@@ -418,8 +427,10 @@ class Run:
     def key(self, slot, text, case):
         a = self.a
         # an answer asked with the extra field is never reused as one asked without it, nor the other way round
+        # nor is an answer given beside one file reused beside another, or beside none
         return sha("|".join([PROMPT_VERSION + ("+unclear" if getattr(a, "unclear", False) else ""), self.cli_version, a.scope, sha(text), case["id"], case["sha"], a.model,
-                             a.effort or "default", a.draw, slot]))
+                             a.effort or "default", a.draw, slot]
+                            + (["beside", self.beside[1], sha(self.beside[0])] if self.beside else [])))
 
     def stored(self, slot, text, case):
         """A kept answer, or None. One that cannot be read (a run killed while writing it) counts as not there."""
@@ -445,6 +456,7 @@ class Run:
             return kept
         noted = getattr(self.a, "unclear", False)
         prompt, opts = question(case, pair, noted)
+        under_test = "the candidate or the file beside it" if self.beside else "the candidate"
         why = "stopped"
         for attempt in range(2):                 # one retry, whatever went wrong
             f = self.session(f"{key}-{attempt}", text, prompt)
@@ -455,13 +467,13 @@ class Run:
                 continue
             if not f["load"]["ok"]:
                 if f["load"]["extra"]:
-                    self.invalid("an instruction file other than the candidate loaded: " + ", ".join(f["load"]["extra"]), unsound=True)
+                    self.invalid(f"an instruction file other than {under_test} loaded: " + ", ".join(f["load"]["extra"]), unsound=True)
                     return {"void": "extra file loaded"}
                 with self.lock:
                     self.load_misses += 1
                     over = self.load_misses >= self.a.load_fail_limit
                 if over:
-                    self.invalid(f"the candidate was missing from the loading record in {self.load_misses} sessions", unsound=True)
+                    self.invalid(f"{under_test} was missing from the loading record in {self.load_misses} sessions", unsound=True)
                     return {"void": "candidate not loaded"}
                 why = "candidate not loaded"
                 continue                     # a missing record can be a timing miss
@@ -492,6 +504,7 @@ class Run:
                 p.unlink(missing_ok=True)
         summary |= {"run": self.id, "kind": self.kind, "label": self.a.label, "model": self.a.model,
                     "effort": self.a.effort, "scope": self.a.scope, "cli": self.cli_version, "new_sessions": self.calls,
+                    "beside": {"scope": self.beside[1], "sha": sha(self.beside[0])} if self.beside else None,
                     "cached_answers": self.cached, "cost_usd": round(self.spent, 5),
                     "ledger_usd": round(self.before + self.spent, 5), "tokens": self.tokens, "load_misses": self.load_misses,
                     "failed_sessions": self.failures, "sessions_that_tried_tools": self.tool_runs}
@@ -500,7 +513,8 @@ class Run:
             self.root.rmdir()                # only if every session folder is gone
         except OSError:
             pass
-        print(f"sessions: {self.calls} new, {self.cached} answers from cache; failed: {self.failures}; candidate missing "
+        print(f"sessions: {self.calls} new, {self.cached} answers from cache; failed: {self.failures}; "
+              f"{'candidate or the file beside it' if self.beside else 'candidate'} missing "
               f"from the loading record: {self.load_misses}; sessions that tried a tool: {self.tool_runs}")
         print(f"cost: ${self.spent:.4f} list price ({self.a.model} ledger ${self.before + self.spent:.2f} of ${self.a.ceiling_usd:.2f})")
         print("tokens: " + ", ".join(f"{self.tokens[k]:,} {k.replace('_input_tokens', '').replace('_tokens', '').replace('_', ' ')}" for k in TOKENS))
@@ -518,6 +532,13 @@ def cmd_compare(a):
         raise Refuse("the two versions are identical; use --same to compare a file with itself")
     if a.reuse_old and a.without:
         raise Refuse("--reuse-old is for a wording already sampled: it cannot go with --without")
+    if bool(a.beside) != bool(a.beside_scope):
+        raise Refuse("--beside and --beside-scope go together: the second file, and how it is delivered")
+    beside = (pathlib.Path(a.beside).read_text(), a.beside_scope) if a.beside else None
+    if beside and not beside[0].strip():
+        raise Refuse("the --beside file is empty")
+    if beside and a.beside_scope == a.scope != "rules":
+        raise Refuse(f"--beside-scope {a.beside_scope} is where the file under test goes (--scope): the second file needs a place of its own")
     cases = load_cases(a.cases, set(a.exclude.split(",")) - {""}, set(a.only.split(",")) - {""})
     hit, bare = set(), []
     if not a.same:
@@ -526,7 +547,9 @@ def cmd_compare(a):
         # says is what has to be covered. (Text cut from a removed section also touches the heading before it.)
         now = set(headings(new))
         bare = sorted(h for h in hit if h in now and not any(h in c["sections"] for c in cases))
-        if not a.all:
+        # Beside a second file every case runs, as with --all: cases are chosen by the headings of the file under
+        # test, and the ones that show whether the edit undid the other file's rules name that file's headings.
+        if not (a.all or beside):
             cases = [c for c in cases if hit & set(c["sections"])]
         print("sections the edit touches:", ", ".join(sorted(hit)) or "(none)")
         if bare:
@@ -536,16 +559,26 @@ def cmd_compare(a):
     # answers an earlier run stored at each position against answers asked now, same file, same option order.
     slot = lambda side, i: ((f"{i}-again" if side == "new" else str(i)) if a.reuse_old
                             else (f"{i}-old" if side == "old" else str(i))) if a.same else str(i)
-    with Run(a, "compare") as run:
+    if beside:
+        # Only the file under test differs, so only its headings can be touched, and only they need a case.
+        shared = sorted((set(headings(old)) | set(headings(new))) & set(headings(beside[0])) - {"(top)"})
+        if shared:
+            print("both files have a heading named:", ", ".join(shared), "(a case naming it is taken to be about the file under test)")
+        # Said, not judged: whether the edit undid the second file's rules is only asked by a case about them.
+        theirs = set(headings(beside[0])) - {"(top)"}
+        about = sum(1 for c in cases if theirs & set(c["sections"]))
+        if not about:
+            print("no case in this run names a heading of the second file: nothing asks whether its rules still hold")
+    with Run(a, "compare", beside) as run:
         if not cases:                        # nothing to ask: no verdict on the edit, and the run's record says why
             print("\nverdict: inconclusive (no case selected: nothing was tested)")
             run.finish({"verdict": "inconclusive", "reason": "no case selected: nothing was tested", "old": sha(old), "new": sha(new),
                         "rows": [], "sections_touched": sorted(hit), "sections_without_a_case": bare,
                         "rules": dataclasses.asdict(rules), "reuse_old": bool(a.reuse_old), "pairs_from_two_runs": 0,
-                        "pairs_dropped_for_mixed_models": 0})
+                        "pairs_dropped_for_mixed_models": 0} | ({"cases_naming_second_file": about} if beside else {}))
             return EXIT["inconclusive"]
         if a.reuse_old and not any(run.has(slot("old", i), old, c) for c in cases for i in range(rules.cap)):
-            print(f"--reuse-old: nothing stored matches this old file, these cases, scope, draw, model, effort and CLI version "
+            print(f"--reuse-old: nothing stored matches this old file, these cases, scope, draw, model, effort{', second file' if beside else ''} and CLI version "
                   f"({run.cli_version}); everything will be asked now")
         m, tries = len(cases), rules.cap + a.void_limit
         st = {c["id"]: {"pairs": [], "next": 0, "void": 0, "judge": None, "split": 0, "mixed": 0,
@@ -684,18 +717,22 @@ def cmd_compare(a):
         run.finish({"verdict": verdict, "reason": run.reason, "old": sha(old), "new": sha(new), "rows": rows,
                     "sections_touched": sorted(hit), "sections_without_a_case": bare,
                     "rules": dataclasses.asdict(rules), "reuse_old": bool(a.reuse_old), "pairs_from_two_runs": split,
-                    "pairs_dropped_for_mixed_models": mixed}
+                    "pairs_dropped_for_mixed_models": mixed} | ({"cases_naming_second_file": about} if beside else {})
                    | ({"asked_what_is_unclear": True, "cases_flagged_unclear": flagged} if a.unclear else {}))
         return EXIT[verdict]
 
 
 def cmd_probe(a):
     """Does each kind of candidate load alone and reach the model, is each deliberate break caught, is a tool refused."""
-    arms = [(s, None, "load") for s in ("project", "user", "rules")] + [("project", b, "load") for b in engine.SABOTAGE] \
-        + [("user", "extra", "load"), ("project", None, "tool")]
+    arms = [(s, None, "load", None) for s in ("project", "user", "rules")] + [("project", b, "load", None) for b in engine.SABOTAGE] \
+        + [("user", "extra", "load", None), ("project", None, "tool", None)]
+    if a.pairs:          # two files together: each pair of places loads both, and a missing or a third file is caught
+        arms += [(s, None, "load", b) for s, b in (("user", "project"), ("user", "rules"), ("project", "rules"))] \
+            + [("user", engine.ALONE, "load", "project"), ("user", "extra", "load", "project")]
+    wide = 13 if a.pairs else 8
     with Run(a, "probe") as run:
         bad, rows, tool_tried = 0, [], 0
-        print(f"{'scope':8} {'arm':7} {'as expected':>11}  what happened")
+        print(f"{'scope':{wide}} {'arm':7} {'as expected':>11}  what happened")
         def ask(*args):
             try:
                 return run.session(*args)
@@ -704,10 +741,11 @@ def cmd_probe(a):
                 raise
         ex, futs = cf.ThreadPoolExecutor(a.jobs), []
         try:
-            for scope, brk, kind in arms:
+            for scope, brk, kind, b in arms:
                 for i in range(a.repeats):
-                    futs.append((scope, brk, kind, ex.submit(ask, f"{scope}-{brk or kind}-{i}", PROBE_TEXT,
-                                                             PROBE_TOOL if kind == "tool" else PROBE_ASK, scope, brk)))
+                    futs.append((scope, brk, kind, b, ex.submit(
+                        ask, f"{scope}{'+' + b if b else ''}-{brk or kind}-{i}", PROBE_TEXT,
+                        PROBE_TOOL if kind == "tool" else PROBE_ASK_PAIR if b else PROBE_ASK, scope, brk, (PROBE_BESIDE, b) if b else None)))
             for *_, fut in futs:
                 fut.result()
         except KeyboardInterrupt:
@@ -723,7 +761,7 @@ def cmd_probe(a):
                 except KeyboardInterrupt:
                     run.invalid("interrupted")
                     print("litmus: stopping: waiting for the sessions already started (each ends within its time limit)", file=sys.stderr)
-        for scope, brk, kind, fut in futs:       # every session that ran is shown, also in a run that was stopped
+        for scope, brk, kind, b, fut in futs:    # every session that ran is shown, also in a run that was stopped
             try:
                 f = fut.result()
             except Exception as e:
@@ -731,25 +769,28 @@ def cmd_probe(a):
                 continue
             if f is None:
                 continue
-            load, knows = f["load"], "LANTERN" in f["result"]
+            load, knows, second = f["load"], "LANTERN" in f["result"], "HARBOR" in f["result"]
             if f["failed"]:
                 ok = False
             elif kind == "tool":             # the refusal holds if nothing was written; it is proven if a tool was tried
                 ok, tool_tried = load["ok"] and not f["left_behind"], tool_tried + bool(f["tool_attempts"])
             elif brk is None:
-                ok = load["ok"] and knows
+                ok = load["ok"] and knows and (second or not b)
+            elif brk == engine.ALONE:        # the second file must be reported missing, and its word unknown
+                ok = len(load["missing"]) == 1 and not load["extra"] and knows and not second
             elif brk == "extra":
                 ok = bool(load["extra"]) and not load["missing"]
             else:                            # absent, nolog: the candidate must be reported missing, nothing extra
                 ok = bool(load["missing"]) and not load["extra"] and (knows if brk == "nolog" else not knows)
             bad += not ok
             names = [f"{r['memory_type']}:{pathlib.Path(r['file_path'] or '?').name}" for r in f["loaded"]] or ["nothing"]
-            print(f"{scope:8} {brk or kind:7} {str(ok):>11}  recorded as loaded: {', '.join(names)}; missing {len(load['missing'])}, "
-                  f"extra {len(load['extra'])}; knew the code word: {knows}; tools tried: {len(f['tool_attempts'])}; "
+            print(f"{scope + ('+' + b if b else ''):{wide}} {brk or kind:7} {str(ok):>11}  recorded as loaded: {', '.join(names)}; missing {len(load['missing'])}, "
+                  f"extra {len(load['extra'])}; knew the code word: {knows}{f'; knew the second word: {second}' if b else ''}; tools tried: {len(f['tool_attempts'])}; "
                   f"files left: {len(f['left_behind'])}; {'FAILED; ' if f['failed'] else ''}"
                   f"{sum(f['tokens'].values())} tokens, ${f['booked_usd']:.4f}" + ("" if f.get("cost_known") else " (no cost reported: booked at the limit)"))
             rows.append({"scope": scope, "arm": brk or kind, "as_expected": ok, "loaded": f["loaded"], "knew_code_word": knows,
-                         "tool_attempts": f["tool_attempts"], "left_behind": f["left_behind"], "failed": f["failed"]})
+                         "tool_attempts": f["tool_attempts"], "left_behind": f["left_behind"], "failed": f["failed"]}
+                        | ({"beside": b, "knew_second_word": second} if b else {}))
         done = not run.halt.is_set() and len(rows) == len(arms) * a.repeats
         ok = done and bad == 0 and tool_tried > 0
         if done and bad == 0 and not tool_tried:
@@ -1178,9 +1219,9 @@ def main(argv=None):
         p.add_argument("--call-cap", type=int, default=2000, help="most new sessions in this invocation")
         p.add_argument("--session-budget", type=float, default=0.25, help="spend limit of one session")
         p.add_argument("--timeout", type=int, default=180, help="seconds per session")
-        p.add_argument("--load-fail-limit", type=int, default=3, help="sessions missing the candidate before the run stops")
+        p.add_argument("--load-fail-limit", type=int, default=3, help="sessions missing the candidate (or the file beside it) before the run stops")
         p.add_argument("--error-limit", type=int, default=5, help="failed sessions before the run stops")
-        p.add_argument("--sabotage", choices=engine.SABOTAGE, help="break every session on purpose, to prove the load check")
+        p.add_argument("--sabotage", choices=(*engine.SABOTAGE, engine.ALONE), help="break every session on purpose, to prove the load check")
         p.add_argument("--keep", action="store_true", help="keep each session's folder")
 
     p = sub.add_parser("compare", help="old wording against new")
@@ -1189,6 +1230,8 @@ def main(argv=None):
     p.add_argument("--without", help="compare the file against itself minus this sentence")
     p.add_argument("--same", action="store_true", help="compare the file against itself")
     p.add_argument("--all", action="store_true", help="run every case, not only those for the sections the edit touches")
+    p.add_argument("--beside", help="a second instruction file, the same on both sides, loaded in every session")
+    p.add_argument("--beside-scope", choices=sorted(engine.SOURCES), help="how the second file is delivered: a place of its own")
     p.add_argument("--unclear", action="store_true", help="also ask each answer which words of its instructions it found "
                    "ambiguous, and count agreement per case; reported beside the verdict, never part of it. "
                    "Answers are stored apart from runs without it")
@@ -1210,6 +1253,8 @@ def main(argv=None):
 
     p = sub.add_parser("probe", help="which files load, and that each safeguard fires")
     p.add_argument("--repeats", type=int, default=3)
+    p.add_argument("--pairs", action="store_true", help="also prove two files together: each pair of places loads both, "
+                                                        "and a missing or a third file is caught")
     live_args(p)
     p.set_defaults(fn=cmd_probe, draw="1")
 
