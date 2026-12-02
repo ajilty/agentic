@@ -237,6 +237,12 @@ What it does not do, on purpose:
   with extended globbing expands to a different tree; and an untracked file
   that `core.ignoreCase` hides. The report is true only when it is printed,
   so the instruction is to run it again first.
+- Print a name as it is. A path, branch, ticket, base or file name, a lock
+  reason and a ref are shown with quoting, substitution, redirection and
+  globbing characters replaced by `?`, so a whole report line pasted into a
+  shell runs nothing a name spelled. Spaces stay, two names can print alike,
+  and the lines are still prose, not commands. The exact path comes from
+  `git worktree list --porcelain -z`.
 - Call a tree done that holds anything: an untracked or git-ignored file, an
   uncommitted change, a result nobody stored, or a lock. It names what is
   there. It reads names case-sensitively whatever `core.ignoreCase` says, so

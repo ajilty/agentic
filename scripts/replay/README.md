@@ -29,6 +29,15 @@ files, or whether a file loaded again after a compaction; `loaded.jsonl` records
 that reload when it happens.
 Cases are real asks and name real systems: keep the set outside this repo.
 
+## What it cannot run
+
+A helper that works in its own worktree. `REPLAY_ALLOW_AGENTS` lets a named
+read-only helper really run, but the sandbox keeps the project's `.claude/`
+read-only, and that is where the CLI makes a helper's worktree: the dispatch
+fails with a read-only file system error before the helper starts. Measured
+once (CLI 2.1.333, Linux) with the orchestrate implementer. So a replay shows
+what a session does up to a writer's dispatch, never what the writer does.
+
 ## Plug a plugin in
 
 A plugin supplies three things, all optional, and scores the output itself:
