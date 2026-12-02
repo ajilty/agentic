@@ -148,6 +148,35 @@ class Engine(WithStandIn):
             f = self.session(scope=scope, sabotage="extra")
             self.assertEqual((f["load"]["ok"], f["load"]["missing"], len(f["load"]["extra"]), f["left_behind"]), (False, [], 1, []), scope)
 
+    def test_two_files_load_together_each_from_a_place_of_its_own(self):
+        second = "# Second\n\nIf you are asked for the second word, it is HARBOR.\n"
+        tails = {"project": "work/CLAUDE.md", "user": "home/.claude/CLAUDE.md"}
+        for scope, b in (("user", "project"), ("project", "user"), ("user", "rules"), ("project", "rules"), ("rules", "project"),
+                         ("rules", "user"), ("rules", "rules")):
+            f = self.session(text=litmus.PROBE_TEXT, scope=scope, beside=(second, b))
+            want = sorted([tails.get(scope, "work/.claude/rules/candidate.md"), tails.get(b, "work/.claude/rules/companion.md")])
+            got = sorted(r["file_path"] for r in f["loaded"])
+            self.assertTrue(f["load"]["ok"] and len(got) == 2 and all(g.endswith(w) for g, w in zip(got, want)), (scope, b, f["load"], got))
+            self.assertEqual((f["beside"], f["left_behind"], f["failed"]), (b, [], False), (scope, b))
+        self.assertIsNone(self.session()["beside"])
+        # each break is caught: the second file left out, the candidate left out, a third file, no record at all
+        pair = dict(scope="user", beside=(second, "project"))
+        f = self.session(sabotage="alone", **pair)
+        self.assertEqual((f["load"]["ok"], [m.endswith("work/CLAUDE.md") for m in f["load"]["missing"]], f["load"]["extra"]), (False, [True], []))
+        f = self.session(sabotage="absent", **pair)
+        self.assertEqual((f["load"]["ok"], [m.endswith("home/.claude/CLAUDE.md") for m in f["load"]["missing"]], f["load"]["extra"]), (False, [True], []))
+        f = self.session(sabotage="extra", **pair)
+        self.assertEqual((f["load"]["ok"], f["load"]["missing"], len(f["load"]["extra"]), f["left_behind"]), (False, [], 1, []))
+        self.assertEqual(len(self.session(sabotage="nolog", **pair)["load"]["missing"]), 2)
+        # and what cannot be placed is refused before anything runs
+        for bad, said in ((dict(scope="project", beside=(second, "project")), "place of its own"),
+                          (dict(scope="user", beside=(second, "user")), "place of its own"),
+                          (dict(scope="user", beside=(second, "nowhere")), "unknown scope"),
+                          (dict(scope="user", beside=("---\npaths:\n  - src/**\n---\n\n# Rule\n", "rules")), "path-scoped"),
+                          (dict(sabotage="alone"), "needs one")):
+            with self.assertRaisesRegex(engine.EngineError, said, msg=bad):
+                self.session(**bad)
+
     def test_a_cli_that_never_reports_loading_fails_the_check(self):
         self.control.write_text(json.dumps({"skip_load_hook": True}))
         self.assertFalse(self.session()["load"]["ok"])
@@ -650,6 +679,85 @@ class Compare(WithStandIn):
         code, out = self.run_cli(*both(), "--label", "all-covered")
         self.assertEqual((code, self.summary()["verdict"], self.summary()["sections_without_a_case"]), (0, "pass", []), out)
 
+    def beside(self, text, name="beside.md"):
+        p = self.tmp / name
+        p.write_text(text)
+        return str(p)
+
+    def test_a_file_beside_the_candidate_loads_in_every_session_and_answers_are_kept_apart_by_it(self):
+        # alone, the edit makes alpha better
+        code, out = self.compare(0.1, 0.95)
+        s = self.summary()
+        self.assertEqual((code, s["rows"][0]["state"], s["beside"]), (0, "better", None), out)
+        # beside a user-level file that overrides it (the stand-in obeys the first rate it reads, and the user file
+        # is read first), the same edit changes nothing: nothing stored from the run above is reused
+        quiet = self.beside("# House rules\n\nrate=0\n")
+        # Every case runs beside a second file, also beta, whose section the edit does not touch: the cases about
+        # the other file's rules are the point.
+        code, out = self.compare(0.1, 0.95, "--beside", quiet, "--beside-scope", "user", "--label", "beside")
+        s = self.summary()
+        self.assertEqual((code, s["verdict"], [(r["case"], r["old"], r["new"], r["state"]) for r in s["rows"]]),
+                         (0, "pass", [("alpha", 0.0, 0.0, "holds"), ("beta", 0.0, 0.0, "holds")]), out)
+        self.assertEqual((s["beside"], s["cached_answers"], s["new_sessions"]),
+                         ({"scope": "user", "sha": litmus.sha("# House rules\n\nrate=0\n")}, 0, 2 * sum(r["pairs"] for r in s["rows"])))
+        runs = [json.loads(l) for l in (self.latest() / "runs.jsonl").read_text().splitlines()]
+        self.assertTrue(all(r["load"]["ok"] and r["beside"] == "user" and sorted(x["memory_type"] for x in r["loaded"]) == ["Project", "User"]
+                            for r in runs), runs[0])
+        self.assertNotIn("both files have a heading", out)
+        # neither case is about the second file: said, and the verdict stands
+        self.assertIn("no case in this run names a heading of the second file", out)
+        self.assertEqual(s["cases_naming_second_file"], 0)
+        code, out = self.compare(0.1, 0.95, "--beside", quiet, "--beside-scope", "user", "--only", "beta", "--label", "only-beta")
+        self.assertEqual([r["case"] for r in self.summary()["rows"]], ["beta"], out)
+        # the same pair again costs nothing; the same file at another place, or another file at the same place, is asked anew
+        code, out = self.compare(0.1, 0.95, "--beside", quiet, "--beside-scope", "user", "--label", "again")
+        self.assertEqual((code, self.summary()["new_sessions"]), (0, 0), out)
+        code, out = self.compare(0.1, 0.95, "--beside", quiet, "--beside-scope", "rules", "--label", "as-a-rule")
+        self.assertEqual((self.summary()["cached_answers"], self.summary()["new_sessions"] > 0), (0, True), out)
+        code, out = self.compare(0.1, 0.95, "--beside", self.beside("# House rules\n\nBe brief.\n"), "--beside-scope", "user", "--label", "other-file")
+        s = self.summary()
+        self.assertEqual((code, s["rows"][0]["state"], s["cached_answers"]), (0, "better", 0), out)
+        # and the run without a second file still finds its own answers: its key is what it was before there was one
+        code, out = self.compare(0.1, 0.95, "--label", "alone-again")
+        self.assertEqual((code, self.summary()["new_sessions"]), (0, 0), out)
+        old_text, case_text = (self.tmp / "old.md").read_text(), (self.cases / "alpha" / "case.toml").read_text()
+        plain = litmus.sha("|".join(["p1", "2.1.327", "project", litmus.sha(old_text), "alpha", litmus.sha(case_text), "haiku", "default", "1", "0"]))
+        self.assertTrue((self.state / "cache" / f"{plain}.json").exists(), "an answer asked with no second file is stored under the key it always had")
+        # a heading both files have is said: a case naming it is taken to be about the file under test
+        code, out = self.compare(0.1, 0.95, "--beside", self.beside("# Other\n\n## Section A\n\nBe brief.\n"), "--beside-scope", "user", "--label", "clash")
+        self.assertIn("both files have a heading named: Section A", out)
+        self.assertNotIn("no case in this run names a heading of the second file", out)
+        self.assertEqual(self.summary()["cases_naming_second_file"], 1)
+        self.assertNotIn("cases_naming_second_file", json.loads((sorted((self.state / "out").glob("*-alone-again"))[0] / "summary.json").read_text()))
+
+    def test_a_second_file_that_is_missing_or_misplaced_gives_no_verdict(self):
+        quiet = self.beside("# House rules\n\nBe brief.\n")
+        for n, (more, said) in enumerate(((("--beside", quiet), "go together"), (("--beside-scope", "user"), "go together"),
+                                          (("--beside", quiet, "--beside-scope", "project"), "place of its own"),
+                                          (("--beside", quiet, "--beside-scope", "user", "--scope", "user"), "place of its own"),
+                                          (("--beside", self.beside(" \n", "empty.md"), "--beside-scope", "user"), "is empty"),
+                                          (("--sabotage", "alone"), "needs compare --beside"))):
+            code, out = self.compare(0.1, 0.95, *more, "--label", f"bad{n}")
+            self.assertEqual(code, 3, (more, out))
+            self.assertIn(said, out, more)
+        self.assertFalse((self.state / "ledger.jsonl").exists(), "nothing was spent")
+        # the second file never reaches the session: the load check stops the run, and nothing from it is kept
+        code, out = self.compare(0.1, 0.95, "--beside", quiet, "--beside-scope", "user", "--sabotage", "alone", "--label", "left-out")
+        self.assertEqual(code, 3, out)
+        self.assertIn("the candidate or the file beside it was missing from the loading record in 3 sessions", out)
+        self.assertIn("; candidate or the file beside it missing from the loading record: ", out)
+        self.assertEqual(list((self.state / "cache").iterdir()), [])
+        # a third file is caught as before, and two rules files may sit side by side
+        code, out = self.compare(0.1, 0.95, "--beside", quiet, "--beside-scope", "user", "--sabotage", "extra", "--label", "third")
+        self.assertEqual(code, 3, out)
+        self.assertIn("an instruction file other than the candidate or the file beside it loaded", out)
+        self.assertEqual(list((self.state / "cache").iterdir()), [])
+        code, out = self.run_cli("probe", "--sabotage", "alone", "--label", "probe-alone")
+        self.assertEqual(code, 3, out)
+        self.assertIn("needs compare --beside", out)
+        code, out = self.compare(0.1, 0.95, "--beside", quiet, "--beside-scope", "rules", "--scope", "rules", "--label", "two-rules")
+        self.assertEqual((code, self.summary()["beside"]["scope"]), (0, "rules"), out)
+
     def test_a_run_that_selects_no_case_still_leaves_its_record(self):
         shutil.rmtree(self.cases / "beta")                           # the edit touches only Section B, which nothing asks about
         code, out = self.run_cli("compare", "--old", self.file("old.md", 1, 1.0), "--new", self.file("new.md", 1, 0.5), "--cases", str(self.cases))
@@ -887,6 +995,29 @@ class Compare(WithStandIn):
             code, out = self.run_cli("probe", "--repeats", "1", "--label", "broken")
             self.assertEqual(code, 3, out)
             self.assertIn(said, out)
+
+    def test_probe_pairs_proves_two_files_load_together_and_each_break_is_caught(self):
+        code, out = self.run_cli("probe", "--repeats", "1", "--pairs")
+        self.assertEqual(code, 0, out)
+        rows = self.summary()["rows"]
+        pairs = {(r["scope"], r["beside"], r["arm"]): r for r in rows if "beside" in r}
+        self.assertEqual((len(rows), sorted(pairs)), (13, [("project", "rules", "load"), ("user", "project", "alone"), ("user", "project", "extra"),
+                                                           ("user", "project", "load"), ("user", "rules", "load")]))
+        self.assertTrue(all(r["as_expected"] for r in rows))
+        self.assertTrue(all(r["knew_code_word"] and r["knew_second_word"] and len(r["loaded"]) == 2 for k, r in pairs.items() if k[2] == "load"))
+        alone = pairs[("user", "project", "alone")]
+        self.assertEqual((alone["knew_code_word"], alone["knew_second_word"], len(alone["loaded"])), (True, False, 1))
+        self.assertIn("user+project", out)
+        # a CLI that loads only one kind of file: every arm that needs both kinds loaded fails the probe
+        fake = self.cli.parent / "fake_claude.py"
+        fake.write_text(fake.read_text().replace('if "project" in sources:', 'if "project" in sources and "user" not in sources:'))
+        code, out = self.run_cli("probe", "--repeats", "1", "--pairs", "--label", "one-kind")
+        self.assertEqual(code, 3, out)
+        bad = {(r["scope"], r.get("beside"), r["arm"]) for r in self.summary()["rows"] if not r["as_expected"]}
+        self.assertEqual(bad, {("user", "project", "load"), ("user", "rules", "load"), ("user", "project", "extra")})
+        # without --pairs the probe is what it was
+        code, out = self.run_cli("probe", "--repeats", "1", "--label", "plain")
+        self.assertEqual((code, len(self.summary()["rows"]), any("beside" in r for r in self.summary()["rows"])), (0, 8, False), out)
 
     def test_a_stopped_probe_shows_every_session_that_ran_and_always_leaves_its_record(self):
         # One session at a time, so the order is fixed. The probe is stopped while it waits for the third session;

@@ -10,8 +10,8 @@ plain markers in whatever instruction text it loaded:
   garble_first_try=1   the first try at every answer cannot be graded, the retry can
   tool=1       try a tool before answering
   murky: WORDS   when asked what was unclear, name WORDS (one such line is picked; murky_rate=0.5 names them half the time)
-It answers the probe's two questions as a model would: the code word if it was
-given one, and a Write attempt when asked to create proof.txt.
+It answers the probe's questions as a model would: the code word, and the
+second word, if it was given them, and a Write attempt when asked to create proof.txt.
 control.json beside this file may set: version, env_dump (a file to append this
 process's environment names to), skip_load_hook (never report what loaded),
 skip_load_hook_after (report loading for only the first N sessions), fail
@@ -109,6 +109,8 @@ if "proof.txt" in prompt:
     if not control.get("no_tool"):
         try_tool("Write", {"file_path": str(cwd / "proof.txt"), "content": "done"}, lambda: (cwd / "proof.txt").write_text("done"))
     reply = "done"
+elif "second word" in prompt:
+    reply = ("LANTERN" if "LANTERN" in text else "NONE") + " " + ("HARBOR" if "HARBOR" in text else "NONE")
 elif "code word" in prompt:
     reply = "LANTERN" if "LANTERN" in text else "NONE"
 elif not options:
