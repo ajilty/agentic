@@ -36,7 +36,8 @@ python3 scripts/litmus/litmus.py compare \
   second measurement.
 - `--unclear`: also ask each answer which words of its instructions it found
   ambiguous, and count agreement per case. Reported beside the verdict, never
-  part of it; see "Asking what was unclear".
+  part of it; see "Asking what was unclear". `--reword` with it also asks how
+  the answer would word them.
 - `--reuse-old`: when the old wording was already sampled (same draw, cases,
   model, effort and Claude Code version), let those answers stand and ask only
   the new wording, about half the cost. The two halves of such a pair were
@@ -99,7 +100,23 @@ to be helpful, and a model that names nothing may still have guessed. The extra
 field also changes the question, so answers asked with `--unclear` are stored
 apart and never mixed with answers asked without it; a comparison of record
 and its rerun should both use it or both not. Only answers that were counted
-in a pair have their notes counted. Not yet tried against a real model.
+in a pair have their notes counted. Tried once against a real model (three
+cases, 104 sessions): every wording listed was in the file, and each case was
+judged as it had been in a run without the question.
+
+`--reword`, with `--unclear`, adds a second field: how the answer would word
+what it found ambiguous. With each wording listed, the summary then carries up
+to three different rewordings (`rewords`, each with how many answers gave it)
+from the answers counted under that wording, the most often given first, and
+how many of those answers gave one at all (`rewordings_given`); the ones for a
+flagged wording are printed under it. Rewordings that differ only in case or
+in the punctuation around them count as one. Free text seldom repeats, so with a real model the
+three shown are often just the first three in alphabetical order; the rest
+are in the answers stored. A rewording from an answer that named nothing is
+dropped. These are a
+model's suggestions for a person to weigh, not tested wordings: a rewording
+earns its place only by a comparison of its own. Answers asked with it are
+stored apart again. Not yet tried against a real model.
 
 ### How often each verdict is reachable
 

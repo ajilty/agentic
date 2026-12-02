@@ -338,6 +338,52 @@ class Compare(WithStandIn):
         self.assertEqual(s["rows"][0]["unclear"]["new"]["phrases"][0]["in_file"], False)
         self.assertIn('"words nobody wrote" (these words are not in the file)', out)
 
+    def test_reword_shows_how_the_answers_would_word_what_they_found_unclear(self):
+        old, new = self.file("old.md", 1), self.file("new.md", 1, extra="\nmurky: when in doubt, ask\n")
+        base = ("compare", "--old", old, "--new", new, "--cases", str(self.cases), "--only", "beta", "--unclear")
+        code, out = self.run_cli(*base)
+        first = self.summary()
+        self.assertEqual((code, "rewords" in first["rows"][0]["unclear"]["new"]["phrases"][0], "asked_for_rewording" in first), (0, False, False), out)
+        self.assertNotIn("would say", out)
+        code, out = self.run_cli(*base, "--reword", "--label", "reworded")
+        s = self.summary()
+        u = s["rows"][0]["unclear"]
+        self.assertEqual((code, s["asked_for_rewording"], s["cached_answers"], s["new_sessions"]), (0, True, 0, first["new_sessions"]), out)
+        self.assertEqual(u["new"]["phrases"], [{"phrase": "when in doubt, ask", "answers": s["rows"][0]["pairs"], "in_file": True,
+                                                "rewords": [{"text": "say plainly: when in doubt, ask", "answers": s["rows"][0]["pairs"]}],
+                                                "rewordings_given": s["rows"][0]["pairs"]}])
+        # the stand-in gives a rewording with every answer; one from an answer that named nothing is not kept
+        kept = [j for j in (json.loads(p.read_text()) for p in (self.state / "cache").iterdir()) if "reword" in j]
+        self.assertEqual(({bool(j["reword"]) for j in kept if not j["unclear"]}, {bool(j["reword"]) for j in kept if j["unclear"]}), ({False}, {True}))
+        self.assertIn(f'      {s["rows"][0]["pairs"]} of them would say: "say plainly: when in doubt, ask"', out)
+        self.assertNotIn("gave a rewording", out)
+        code, out = self.run_cli(*base, "--label", "unclear-again")       # the answers without the second field are still there, apart
+        self.assertEqual((self.summary()["new_sessions"], self.summary()["rows"]), (0, first["rows"]), out)
+        code, out = self.run_cli(*[x for x in base if x != "--unclear"], "--reword", "--label", "alone")
+        self.assertEqual(code, 3, out)
+        self.assertIn("give both", out)
+        # rewordings go with the group their answers were counted in: most often given first, three at most, and
+        # variants in case or punctuation as one
+        notes = ["when in doubt", "when in doubt, ask the owner first", "when in doubt, ask the owner first", "ask the owner first", "ask the owner first"]
+        groups = litmus.note_groups(notes)
+        self.assertEqual([(g[0], g[1], g[2]) for g in groups], [("when in doubt, ask the owner first", 3, [0, 1, 2]), ("ask the owner first", 2, [3, 4])])
+        self.assertEqual(litmus.unclear_groups(notes), [(g[0], g[1]) for g in groups])
+        self.assertEqual(litmus.rewordings(["Ask first.", "ask first", "", "check", "be sure", "ask FIRST", "always", " . "]),
+                         ([{"text": "Ask first.", "answers": 3}, {"text": "always", "answers": 1}, {"text": "be sure", "answers": 1}], 6))
+        self.assertEqual(litmus.rewordings(["wait > 5 minutes", "wait < 5 minutes", "如有疑问请询问"])[1], 3)       # not one, and none lost
+        # end to end with two wordings named: each carries only the rewordings of the answers counted under it
+        two = self.file("two.md", 1, extra="\nmurky: when in doubt, ask\nmurky: takes effect\n")
+        code, out = self.run_cli("compare", "--old", two, "--same", "--cases", str(self.cases), "--only", "beta", "--unclear", "--reword", "--label", "two")
+        phrases = self.summary()["rows"][0]["unclear"]["new"]["phrases"]
+        self.assertEqual(sorted(ph["phrase"] for ph in phrases), ["takes effect", "when in doubt, ask"], out)
+        for ph in phrases:
+            self.assertEqual((ph["rewords"], ph["rewordings_given"]), ([{"text": "say plainly: " + ph["phrase"], "answers": ph["answers"]}], ph["answers"]))
+        self.assertEqual(litmus.one_line("a\u200db \x1b[31m c\n d"), "ab [31m c d")
+        self.assertEqual(litmus.reply_unclear('{"action": "a", "unclear": "a\\u001b[31mb"}'), "a[31mb")
+        q = lambda **kw: litmus.question({"id": "x", "situation": "S", "options": ["A", "B"]}, 0, **kw)[0]
+        self.assertTrue(q(unclear=True, reword=True).endswith(litmus.ASK_REWORD) and '"unclear": "' in q(unclear=True, reword=True))
+        self.assertEqual(litmus.reply_unclear('{"action": "a", "unclear": "x", "reword": " two\\n lines "}', "reword"), "two lines")
+
     def test_unclear_notes_ride_on_a_regression_and_only_counted_answers_have_theirs_counted(self):
         murky = "\nmurky: when in doubt, ask\n"
         code, out = self.run_cli("compare", "--old", self.file("old.md", 1), "--new", self.file("new.md", 0, extra=murky),

@@ -123,6 +123,8 @@ else:
     if '"unclear"' in prompt:                # asked which words were unclear: those after "murky:" in what loaded, if any
         murky = re.findall(r"^murky: (.*)$", text, re.M) or [m for m in [control.get("murky")] if m]
         answer["unclear"] = rng.choice(murky) if murky and rng.random() < mark("murky_rate", 1) else ""
+    if '"reword"' in prompt:                 # asked how to word them: a fixed turn of phrase, also when it named nothing
+        answer["reword"] = "say plainly: " + (answer.get("unclear") or "nothing")
     reply = json.dumps(answer)
 
 print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": reply, "num_turns": 1,
