@@ -696,16 +696,39 @@ def cmd_probe(a):
     with Run(a, "probe") as run:
         bad, rows, tool_tried = 0, [], 0
         print(f"{'scope':8} {'arm':7} {'as expected':>11}  what happened")
-        with cf.ThreadPoolExecutor(a.jobs) as ex:
+        def ask(*args):
             try:
-                futs = [(scope, brk, kind, ex.submit(run.session, f"{scope}-{brk or kind}-{i}", PROBE_TEXT,
-                                                     PROBE_TOOL if kind == "tool" else PROBE_ASK, scope, brk))
-                        for scope, brk, kind in arms for i in range(a.repeats)]
-                results = [(scope, brk, kind, fut.result()) for scope, brk, kind, fut in futs]
-            except KeyboardInterrupt:
-                run.invalid("interrupted")
-                results = []
-        for scope, brk, kind, f in results:
+                return run.session(*args)
+            except BaseException as e:           # an error of our own: stop here, before a worker starts the next one
+                run.invalid(f"litmus failed while sessions ran ({type(e).__name__})")
+                raise
+        ex, futs = cf.ThreadPoolExecutor(a.jobs), []
+        try:
+            for scope, brk, kind in arms:
+                for i in range(a.repeats):
+                    futs.append((scope, brk, kind, ex.submit(ask, f"{scope}-{brk or kind}-{i}", PROBE_TEXT,
+                                                             PROBE_TOOL if kind == "tool" else PROBE_ASK, scope, brk)))
+            for *_, fut in futs:
+                fut.result()
+        except KeyboardInterrupt:
+            run.invalid("interrupted")           # queued sessions are dropped; those in flight finish and are shown
+        except BaseException:
+            run.invalid("litmus failed while sessions ran")         # whatever it was: the queued ones do not start
+            raise
+        finally:
+            while True:                          # the sessions already started are paid for: they are waited for and
+                try:                             # booked, however often the interrupt is repeated
+                    ex.shutdown(wait=True)
+                    break
+                except KeyboardInterrupt:
+                    run.invalid("interrupted")
+                    print("litmus: stopping: waiting for the sessions already started (each ends within its time limit)", file=sys.stderr)
+        for scope, brk, kind, fut in futs:       # every session that ran is shown, also in a run that was stopped
+            try:
+                f = fut.result()
+            except Exception as e:
+                print(f"litmus: a session failed while the run was stopping ({type(e).__name__}: {e}); it is not shown", file=sys.stderr)
+                continue
             if f is None:
                 continue
             load, knows = f["load"], "LANTERN" in f["result"]

@@ -555,12 +555,12 @@ class Compare(WithStandIn):
         code, out = probe("ends", "haiku", "0.025")
         self.assertEqual((code, state["most"]), (0, 2), out)             # every arm ran, never more than two at once
         state.update(now=0, most=0, calls=0)
-        # Room for one at a time, and the first never runs: nothing else is running to wake the two that wait, so its
-        # place has to be given back, with the word passed on, and given back once: never two at once afterwards.
+        # Room for one at a time, and the first never runs: nothing else is running to wake the two that wait, so the
+        # word has to be passed on. An error of our own stops the probe there, so those that waited wake to find the
+        # run over and start nothing. (The next test drives a place given back to a session that goes on to run.)
         engine.run_session = stand_in(fail_first=True)
         code, out = probe("never-ran", "sonnet", "0.018")
-        self.assertEqual((code, state["most"]), (3, 1), out)
-        self.assertGreater(state["calls"], 2, "the sessions that waited went on to run")
+        self.assertEqual((code, state["most"], state["calls"]), (3, 1, 1), out)
 
     def test_a_place_given_back_wakes_whoever_waits_with_nothing_else_running(self):
         # Room for one session. The first holds the place and then never runs; a second waits for it. No other
@@ -887,6 +887,52 @@ class Compare(WithStandIn):
             code, out = self.run_cli("probe", "--repeats", "1", "--label", "broken")
             self.assertEqual(code, 3, out)
             self.assertIn(said, out)
+
+    def test_a_stopped_probe_shows_every_session_that_ran_and_always_leaves_its_record(self):
+        # One session at a time, so the order is fixed. The probe is stopped while it waits for the third session;
+        # that session ends and is shown with the two before it, and the five behind it never start.
+        real = engine.run_session
+        self.addCleanup(setattr, engine, "run_session", real)
+
+        def interrupted_after_third(times):
+            done = []
+            def run_session(**kw):
+                f = real(**kw)
+                done.append(1)
+                if len(done) == 3:
+                    for _ in range(times):
+                        os.kill(os.getpid(), signal.SIGINT)      # as Ctrl-C does: the waiting main thread gets it
+                        time.sleep(0.4)                          # and has stopped the run before this session returns
+                return f
+            return run_session
+        for label, times in (("once", 1), ("twice", 2)):     # a second interrupt, while the probe waits for this session, changes nothing
+            with self.subTest(label):
+                engine.run_session = interrupted_after_third(times)
+                code, out = self.run_cli("probe", "--repeats", "1", "--jobs", "1", "--label", label)
+                self.assertNotIn("internal error", out)
+                s = self.summary()
+                self.assertEqual((code, s["ok"], s["reason"], s["new_sessions"], s["label"]), (3, False, "interrupted", 3, label), out)
+                self.assertEqual([(r["scope"], r["arm"], r["as_expected"]) for r in s["rows"]],
+                                 [("project", "load", True), ("user", "load", True), ("rules", "load", True)])
+                self.assertIn("(stopped: interrupted)", out)
+                self.assertEqual("waiting for the sessions already started" in out, times == 2)
+                self.assertEqual(list(self.root.iterdir()), [], "no session folder is left behind")
+        # a probe stopped for another reason shows what ran too: here the cap on new sessions, after two
+        engine.run_session = real
+        code, out = self.run_cli("probe", "--repeats", "1", "--jobs", "1", "--call-cap", "2", "--label", "capped")
+        s = self.summary()
+        self.assertEqual((code, s["ok"], s["new_sessions"], len(s["rows"]), s["label"]), (3, False, 2, 2, "capped"), out)
+        # an error of our own while sessions run stops the probe there: the six sessions behind it do not run on, paid for
+        calls = []
+        def breaks(**kw):
+            calls.append(1)
+            if len(calls) == 2:
+                raise OSError("the engine broke")
+            return real(**kw)
+        engine.run_session = breaks
+        code, out = self.run_cli("probe", "--repeats", "1", "--jobs", "1", "--label", "broke")
+        self.assertEqual((code, len(calls)), (3, 2), out)
+        self.assertIn("the engine broke", out)
 
     def test_probe_fails_when_a_tool_call_is_not_refused(self):
         fake = self.cli.parent / "fake_claude.py"
