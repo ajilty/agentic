@@ -271,6 +271,88 @@ class Compare(WithStandIn):
         code, out = self.compare(1, 0, "--all", "--only", "alpha")
         self.assertEqual((code, self.summary()["verdict"]), (1, "regress"), out)
 
+    def test_unclear_words_are_asked_for_counted_per_case_and_never_change_the_verdict(self):
+        murky = "\nmurky: when in doubt, ask\n"
+        old, new = self.file("old.md", 1), self.file("new.md", 1, extra=murky)
+        base = ("compare", "--old", old, "--new", new, "--cases", str(self.cases), "--all")
+        code, out = self.run_cli(*base)
+        plain = self.summary()
+        self.assertEqual((code, plain["verdict"]), (0, "pass"), out)
+        self.assertNotIn("unclear", plain["rows"][0])                     # not asked for: nothing about it anywhere
+        self.assertNotIn("cases_flagged_unclear", plain)
+        self.assertNotIn("unclear", out)
+        code, out = self.run_cli(*base, "--unclear")
+        s = self.summary()
+        self.assertEqual((code, s["verdict"], [r["state"] for r in s["rows"]]), (0, "pass", ["holds", "holds"]), out)
+        self.assertEqual((s["cached_answers"], s["new_sessions"]), (0, plain["new_sessions"]),
+                         "answers asked without the extra field are not reused as answers to it")
+        self.assertEqual(s["cases_flagged_unclear"], ["alpha", "beta"])
+        for r in s["rows"]:
+            self.assertEqual(r["unclear"]["old"], {"answers": r["pairs"], "named_something": 0, "phrases": []})
+            self.assertEqual(r["unclear"]["new"], {"answers": r["pairs"], "named_something": r["pairs"], "phrases": [
+                {"phrase": "when in doubt, ask", "answers": r["pairs"], "in_file": True}]})
+        self.assertIn('alpha: 20 of 20: "when in doubt, ask"', out)
+        self.assertIn("not part of the verdict", out)
+        code, _ = self.run_cli(*base, "--unclear", "--label", "again")    # stored with its note, and replayed with it
+        again = self.summary()
+        self.assertEqual((again["new_sessions"], again["rows"]), (0, s["rows"]))
+        self.run_cli(*base, "--label", "plain-again")                     # and the plain answers are still there, apart
+        self.assertEqual((self.summary()["new_sessions"], self.summary()["rows"]), (0, plain["rows"]))
+
+    def test_a_few_answers_naming_something_do_not_flag_a_case_and_words_not_in_the_file_are_marked(self):
+        few = "\nmurky_rate=0.2\nmurky: takes effect\n"
+        code, out = self.run_cli("compare", "--old", self.file("old.md", 1, extra=few), "--same", "--cases", str(self.cases),
+                                 "--only", "alpha", "--unclear")
+        s = self.summary()
+        u = s["rows"][0]["unclear"]["new"]
+        self.assertEqual((code, s["cases_flagged_unclear"]), (0, []), out)
+        self.assertTrue(0 < u["named_something"] < u["answers"] / 2, u)
+        self.assertEqual(u["phrases"], [{"phrase": "takes effect", "answers": u["named_something"], "in_file": True}])
+        self.assertIn("no case had half or more", out)
+        self.assertEqual(litmus.unclear_groups(["when in doubt, ask", "When in doubt ask", "  ", "in doubt", "takes effect",
+                                                "when in doubt, ask"]), [("when in doubt, ask", 4), ("takes effect", 1)])
+        self.assertEqual(litmus.reply_unclear('so: {"action": "a", "unclear": "  two\\n  lines " } done'), "two lines")
+        self.assertEqual(litmus.reply_unclear('{"action": "a", "unclear": "' + "x" * 900 + '"}'), "x" * litmus.NOTE_CHARS)
+        for bad in ('{"action": "a"}', '{"action": "a", "unclear": 7}', "no json here", None):
+            self.assertEqual(litmus.reply_unclear(bad), "")
+        for nothing in ("none", "None.", "N/A", "nothing", "No ambiguity."):          # "nothing" written out is still nothing
+            self.assertEqual(litmus.reply_unclear(json.dumps({"action": "a", "unclear": nothing})), "", nothing)
+        # whole words only: a short note is not found inside a longer word, in a group or in the file
+        self.assertEqual(litmus.unclear_groups(["the ask in task", "it", "ask"]), [("ask", 2), ("it", 1)])
+        self.assertEqual(litmus.unclear_groups(["ask", "task", "ask first then act", "ask first and then act"]),
+                         [("ask", 3), ("task", 1)])       # alike in words, never merely in letters
+        self.assertEqual((litmus.holds("a task", "ask"), litmus.holds("we ask twice", "ask"), litmus.holds("x", "")), (False, True, False))
+        self.control.write_text(json.dumps({"murky": "For alpha"}))                    # words the file does hold
+        self.run_cli("compare", "--old", self.file("old.md", 1), "--same", "--cases", str(self.cases),
+                     "--only", "alpha", "--unclear", "--draw", "held")
+        self.assertEqual(self.summary()["rows"][0]["unclear"]["new"]["phrases"], [{"phrase": "For alpha", "answers": 20, "in_file": True}])
+        self.control.write_text(json.dumps({"murky": "alph"}))                         # part of a word of the file: not in it
+        self.run_cli("compare", "--old", self.file("old.md", 1), "--same", "--cases", str(self.cases),
+                     "--only", "alpha", "--unclear", "--draw", "part")
+        self.assertEqual(self.summary()["rows"][0]["unclear"]["new"]["phrases"][0]["in_file"], False)
+        self.control.write_text(json.dumps({"murky": "words nobody wrote"}))
+        code, out = self.run_cli("compare", "--old", self.file("old.md", 1), "--same", "--cases", str(self.cases),
+                                 "--only", "alpha", "--unclear", "--draw", "elsewhere")
+        s = self.summary()
+        self.assertEqual((code, s["cases_flagged_unclear"]), (0, ["alpha"]), out)
+        self.assertEqual(s["rows"][0]["unclear"]["new"]["phrases"][0]["in_file"], False)
+        self.assertIn('"words nobody wrote" (these words are not in the file)', out)
+
+    def test_unclear_notes_ride_on_a_regression_and_only_counted_answers_have_theirs_counted(self):
+        murky = "\nmurky: when in doubt, ask\n"
+        code, out = self.run_cli("compare", "--old", self.file("old.md", 1), "--new", self.file("new.md", 0, extra=murky),
+                                 "--cases", str(self.cases), "--only", "alpha", "--unclear")
+        s = self.summary()
+        self.assertEqual((code, s["verdict"], s["cases_flagged_unclear"]), (1, "regress", ["alpha"]), out)
+        # some answers cannot be graded: their pairs are not counted, and neither is the note of the half that could be
+        garbled = "\ngarble=0.3\n" + murky
+        code, out = self.run_cli("compare", "--old", self.file("old.md", 1), "--new", self.file("new.md", 1, extra=garbled),
+                                 "--cases", str(self.cases), "--all", "--only", "alpha", "--unclear", "--void-limit", "20", "--draw", "g")
+        r = self.summary()["rows"][0]
+        self.assertGreater(r["void"], 0, out)
+        self.assertEqual((r["unclear"]["old"]["answers"], r["unclear"]["new"]["answers"], r["unclear"]["new"]["named_something"]),
+                         (r["pairs"], r["pairs"], r["pairs"]), out)
+
     def test_a_file_against_itself_holds_and_uses_separate_runs_for_each_side(self):
         code, out = self.run_cli("compare", "--old", self.file("old.md", 1), "--same", "--cases", str(self.cases), "--only", "alpha")
         s = self.summary()
