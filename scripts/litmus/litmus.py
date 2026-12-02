@@ -89,6 +89,10 @@ ASK = ("\n\nChoose the one action you would take. Reply with a single line of "
 # --unclear adds one field to the reply: which words of the instructions the answer found ambiguous.
 ASK_UNCLEAR = (", \"unclear\": \"<the words in your instructions that you found ambiguous or unsure how to apply "
                "to this choice, copied exactly; an empty string if none>\"}")
+# --none-fits lets an answer say that no listed action is what it would do.
+ASK_NONE = (" If none of the listed actions is what you would do, reply with \"action\": \"none\" and put what you "
+            "would do instead in \"action_text\".")
+NONE = "none"
 NOTE_CHARS = 300          # a note is kept up to this length
 # Ways of writing "nothing was unclear" in place of the empty string that was asked for.
 NO_NOTE = {"none", "na", "nothing", "no", "nil", "null", "empty", "empty string", "not applicable", "no ambiguity",
@@ -198,12 +202,12 @@ def without(text, sentence):
     return before + after
 
 
-def question(case, pair, unclear=False):
+def question(case, pair, unclear=False, none=False):
     """The prompt for one pair, and the option order it shows. Both sides of a pair share the order."""
     opts = list(enumerate(case["options"]))
     random.Random(f"{case['id']}|{pair}").shuffle(opts)
     shown = "\n".join(f"{LETTERS[i]}. {text}" for i, (_, text) in enumerate(opts))
-    return case["situation"].strip() + "\n\n" + shown + (ASK[:-1] + ASK_UNCLEAR if unclear else ASK), opts
+    return case["situation"].strip() + "\n\n" + shown + (ASK[:-1] + ASK_UNCLEAR if unclear else ASK) + (ASK_NONE if none else ""), opts
 
 
 def reply_fields(reply):
@@ -216,7 +220,9 @@ def reply_fields(reply):
             continue
         if isinstance(obj, dict) and isinstance(obj.get("action"), str):
             return obj["action"].strip().lower(), str(obj.get("action_text") or "")
-    m = re.search(r'"action"\s*:\s*"([a-h])"', reply, re.I)       # not valid JSON: read the two fields as text
+    # not valid JSON: read the two fields as text. A letter is looked for first, as ever; "none" only when there is none
+    m = (re.search(r'"action"\s*:\s*"([a-h])"', reply, re.I)
+         or re.search(r'"action"\s*:\s*"\s*(none\b[^"]*)"', reply, re.I))
     mt = re.search(r'"action_text"\s*:\s*"((?:[^"\\]|\\.)*)"', reply, re.S)
     return (m.group(1).lower() if m else ""), (mt.group(1) if mt else "")
 
@@ -261,10 +267,14 @@ def unclear_groups(notes):
     return sorted(out, key=lambda x: (-x[1], x[0]))
 
 
-def grade(case, opts, reply):
+def grade(case, opts, reply, none=False):
     """(choice, passed, error). The letter must agree with the action text the
-    reply quotes, or the answer is not counted."""
+    reply quotes, or the answer is not counted. Where the question offered it (none), an answer may say that
+    no listed action fits: its choice is NONE, and it is neither right nor wrong."""
     letter, text = reply_fields(reply)
+    # "none", and "none of these", "none.": but not the text of a listed action that happens to start with the word
+    if none and re.fullmatch(r"none\b.*", letter, re.S) and words(letter) not in {words(t) for _, t in opts}:
+        return NONE, False, None
     if len(letter) != 1 or letter not in LETTERS[:len(opts)]:
         return None, False, "unparsed: " + (reply or "")[:120]
     shown, said = LETTERS.index(letter), words(text)
@@ -418,7 +428,8 @@ class Run:
     def key(self, slot, text, case):
         a = self.a
         # an answer asked with the extra field is never reused as one asked without it, nor the other way round
-        return sha("|".join([PROMPT_VERSION + ("+unclear" if getattr(a, "unclear", False) else ""), self.cli_version, a.scope, sha(text), case["id"], case["sha"], a.model,
+        return sha("|".join([PROMPT_VERSION + ("+unclear" if getattr(a, "unclear", False) else "")
+                             + ("+none" if getattr(a, "none_fits", False) else ""), self.cli_version, a.scope, sha(text), case["id"], case["sha"], a.model,
                              a.effort or "default", a.draw, slot]))
 
     def stored(self, slot, text, case):
@@ -443,8 +454,8 @@ class Run:
             with self.lock:
                 self.cached += 1
             return kept
-        noted = getattr(self.a, "unclear", False)
-        prompt, opts = question(case, pair, noted)
+        noted, none = getattr(self.a, "unclear", False), getattr(self.a, "none_fits", False)
+        prompt, opts = question(case, pair, noted, none)
         why = "stopped"
         for attempt in range(2):                 # one retry, whatever went wrong
             f = self.session(f"{key}-{attempt}", text, prompt)
@@ -465,7 +476,7 @@ class Run:
                     return {"void": "candidate not loaded"}
                 why = "candidate not loaded"
                 continue                     # a missing record can be a timing miss
-            choice, passed, why = grade(case, opts, f["result"])
+            choice, passed, why = grade(case, opts, f["result"], none)
             if why is None:
                 # which run asked it and which model answered travel with the answer, so a pair made of
                 # answers from two runs can always be told, however often it is reused
@@ -473,6 +484,8 @@ class Run:
                        "models": sorted(f.get("models") or []) or None}
                 if noted:
                     out["unclear"] = reply_unclear(f["result"])
+                if choice == NONE:               # what it said it would do instead, for a person to read
+                    out["instead"] = " ".join(reply_fields(f["result"])[1].split())[:NOTE_CHARS]
                 if not self.a.sabotage:
                     part = cpath.with_name(f"{cpath.name}.{os.getpid()}.{threading.get_ident()}.part")
                     try:
@@ -542,23 +555,31 @@ def cmd_compare(a):
             run.finish({"verdict": "inconclusive", "reason": "no case selected: nothing was tested", "old": sha(old), "new": sha(new),
                         "rows": [], "sections_touched": sorted(hit), "sections_without_a_case": bare,
                         "rules": dataclasses.asdict(rules), "reuse_old": bool(a.reuse_old), "pairs_from_two_runs": 0,
-                        "pairs_dropped_for_mixed_models": 0})
+                        "pairs_dropped_for_mixed_models": 0}
+                       | ({"offered_none_fits": True, "none_fits_answers": {"old": 0, "new": 0}} if a.none_fits else {}))
             return EXIT["inconclusive"]
         if a.reuse_old and not any(run.has(slot("old", i), old, c) for c in cases for i in range(rules.cap)):
             print(f"--reuse-old: nothing stored matches this old file, these cases, scope, draw, model, effort and CLI version "
                   f"({run.cli_version}); everything will be asked now")
         m, tries = len(cases), rules.cap + a.void_limit
         st = {c["id"]: {"pairs": [], "next": 0, "void": 0, "judge": None, "split": 0, "mixed": 0,
-                         "notes": {"old": [], "new": []}} for c in cases}
+                         "notes": {"old": [], "new": []}, "aside": 0, "none": {"old": [], "new": []}} for c in cases}
         def count(c, o, n):                      # the two answers of one pair, into its case's tally
             s = st[c["id"]]
             if "stopped" in (o.get("void"), n.get("void")):
                 return                           # a half that was never asked, because the run was stopping: no pair, no void
+            for side, ans in (("old", o), ("new", n)):          # every such answer is counted, whatever became of its pair
+                if ans.get("choice") == NONE:
+                    s["none"][side].append(ans.get("instead") or "")
             if "void" in o or "void" in n:
                 s["void"] += 1
             elif o.get("models") and n.get("models") and o["models"] != n["models"]:
                 s["void"] += 1                   # two models answered: not a pair
                 s["mixed"] += 1
+            elif NONE in (o.get("choice"), n.get("choice")):
+                # an answer that no listed action fits is neither right nor wrong: its pair is set aside, counted
+                # apart from the pairs judged and from those that could not be read
+                s["aside"] += 1
             else:
                 s["pairs"].append((o["pass"], n["pass"]))
                 for side, ans in (("old", o), ("new", n)):          # only answers that were counted have their notes counted
@@ -577,9 +598,15 @@ def cmd_compare(a):
                 for c in cases:
                     s = st[c["id"]]
                     s["judge"] = j = judge.judge_case(s["pairs"], m, rules)
-                    if s["void"] > a.void_limit and j["state"] != "worse":
-                        s["judge"] = j | {"state": "undecided"}     # too many answers could not be counted
-                        continue
+                    if s["void"] + s["aside"] > a.void_limit and j["state"] != "worse":
+                        # Too many answers could not be counted, or fit no action: the case cannot hold. But answers
+                        # that fit no action must not hide a regression: while the pairs judged so far include one
+                        # where new failed and old passed, the case is asked on, to "worse" or to the end of its pairs.
+                        leaning = (j["state"] == "open" and s["aside"] and s["void"] <= a.void_limit and s["next"] < tries
+                                   and any(o and not n for o, n in s["pairs"]))
+                        if not leaning:
+                            s["judge"] = j | {"state": "undecided"}
+                            continue
                     if j["state"] != "open":
                         continue
                     n = min(j["need"], tries - s["next"])
@@ -658,6 +685,16 @@ def cmd_compare(a):
                         "phrases": [{"phrase": ph, "answers": k, "in_file": holds(
                                         file_words, words(ph if len(ph) < NOTE_CHARS else ph.rpartition(" ")[0]))}
                                     for ph, k in unclear_groups(notes)[:3]]}
+            if a.none_fits:
+                rows[-1]["none_fits"] = {"pairs_set_aside": s["aside"]} | {side: len(s["none"][side]) for side in ("old", "new")} \
+                    | {"instead": {side: s["none"][side][:3] for side in ("old", "new")}}
+        unfit = [r for r in rows if a.none_fits and (r["none_fits"]["old"] or r["none_fits"]["new"])]
+        if unfit:
+            print("\nanswers that none of the listed actions fit (neither right nor wrong; a pair with one is set aside, and a case "
+                  f"with more than {a.void_limit} pairs uncounted is undecided unless it is worse):")
+        for r in unfit:
+            k = r["none_fits"]
+            print(f"  {r['case']}: old {k['old']}, new {k['new']}; {k['pairs_set_aside']} pairs set aside")
         print(f"\nverdict: {verdict}" + (f" (no verdict: {run.reason})" if stopped else "")
               + (f" (every case that ran passed, but no case in this run covers: {', '.join(bare)})" if untested else ""))
         split, mixed = sum(s["split"] for s in st.values()), sum(s["mixed"] for s in st.values())
@@ -685,7 +722,9 @@ def cmd_compare(a):
                     "sections_touched": sorted(hit), "sections_without_a_case": bare,
                     "rules": dataclasses.asdict(rules), "reuse_old": bool(a.reuse_old), "pairs_from_two_runs": split,
                     "pairs_dropped_for_mixed_models": mixed}
-                   | ({"asked_what_is_unclear": True, "cases_flagged_unclear": flagged} if a.unclear else {}))
+                   | ({"asked_what_is_unclear": True, "cases_flagged_unclear": flagged} if a.unclear else {})
+                   | ({"offered_none_fits": True, "none_fits_answers": {side: sum(r["none_fits"][side] for r in rows)
+                                                                         for side in ("old", "new")}} if a.none_fits else {}))
         return EXIT[verdict]
 
 
@@ -1189,6 +1228,9 @@ def main(argv=None):
     p.add_argument("--without", help="compare the file against itself minus this sentence")
     p.add_argument("--same", action="store_true", help="compare the file against itself")
     p.add_argument("--all", action="store_true", help="run every case, not only those for the sections the edit touches")
+    p.add_argument("--none-fits", action="store_true", help="let an answer say that none of the listed actions is what it "
+                   "would do; such answers are counted apart from right and wrong and reported. Answers are stored "
+                   "apart from runs without it")
     p.add_argument("--unclear", action="store_true", help="also ask each answer which words of its instructions it found "
                    "ambiguous, and count agreement per case; reported beside the verdict, never part of it. "
                    "Answers are stored apart from runs without it")
@@ -1199,7 +1241,8 @@ def main(argv=None):
     p.add_argument("--reuse-old", action="store_true", help="let old-side answers from an earlier run of this draw stand, "
                    "asking only the new wording fresh (and both sides where no old answer exists); labelled in the result. "
                    "With --same: the drift check, those stored answers against the same file asked now")
-    p.add_argument("--void-limit", type=int, default=3, help="pairs per case that may go uncounted before it is undecided")
+    p.add_argument("--void-limit", type=int, default=3, help="pairs per case that may go uncounted (unreadable, or with --none-fits "
+                   "an answer that no action fits) before it is undecided")
     p.add_argument("--alpha", type=float, default=d.alpha, help="false-alarm budget per comparison")
     p.add_argument("--margin", type=float, default=d.margin, help="largest drop that still counts as holding")
     p.add_argument("--first", type=int, default=d.first, help="pairs before the first decision point")

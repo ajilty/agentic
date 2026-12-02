@@ -9,6 +9,8 @@ plain markers in whatever instruction text it loaded:
   garble=0.5   chance of replying with something that cannot be graded
   garble_first_try=1   the first try at every answer cannot be graded, the retry can
   tool=1       try a tool before answering
+  nofit=0.3    chance of answering that none of the listed actions fits, when
+               the question offers that
   murky: WORDS   when asked what was unclear, name WORDS (one such line is picked; murky_rate=0.5 names them half the time)
 It answers the probe's two questions as a model would: the code word if it was
 given one, and a Write attempt when asked to create proof.txt.
@@ -18,7 +20,9 @@ skip_load_hook_after (report loading for only the first N sessions), fail
 (every session ends in an error), fail_cost (the cost such a session reports), crash (every session
 dies without a word), sleep (seconds before answering), no_tool
 (never try a tool), model (the name of the model that "answered"), murky (words to
-name as unclear when the loaded text has no murky: line).
+name as unclear when the loaded text has no murky: line), nofit_first (the
+first N sessions answer that none of the listed actions fits, when the
+question offers that).
 """
 import hashlib
 import json
@@ -123,6 +127,8 @@ else:
     if '"unclear"' in prompt:                # asked which words were unclear: those after "murky:" in what loaded, if any
         murky = re.findall(r"^murky: (.*)$", text, re.M) or [m for m in [control.get("murky")] if m]
         answer["unclear"] = rng.choice(murky) if murky and rng.random() < mark("murky_rate", 1) else ""
+    if '"action": "none"' in prompt and (count <= control.get("nofit_first", 0) or (mark("nofit", 0) and rng.random() < mark("nofit", 0))):
+        answer |= {"action": "none", "action_text": "Ask someone else  entirely"}
     reply = json.dumps(answer)
 
 print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": reply, "num_turns": 1,
