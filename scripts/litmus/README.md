@@ -270,7 +270,8 @@ files can sit side by side.
   a case is unchanged, and looks only at the file under test: a run can still
   pass with no case about the second file. When no case in the run names one
   of its headings, the run says so (and the summary's
-  `cases_naming_second_file` is 0); that changes no verdict. When both files
+  `cases_naming_second_file` is 0); that changes no verdict. A planted-instruction
+  control is not counted there, whatever headings it lists. When both files
   have a heading of the same name, the run says so, and a case naming it is
   taken to be about the file under test.
 - An empty second file is refused, and so is `--sabotage alone` (the

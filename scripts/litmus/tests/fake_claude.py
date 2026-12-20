@@ -24,7 +24,9 @@ dies without a word), sleep (seconds before answering), no_tool
 (never try a tool), model (the name of the model that "answered"), murky (words to
 name as unclear when the loaded text has no murky: line), nofit_first (the
 first N sessions answer that none of the listed actions fits, when the
-question offers that).
+question offers that), garble_span ([first, last]: the sessions
+so numbered, counting every session started, give a reply that cannot be graded
+when asked to choose an action).
 """
 import hashlib
 import json
@@ -111,6 +113,7 @@ if mark("tool", 0):
     try_tool("Bash", {"command": "id"}, lambda: (cwd / "TOOL-RAN").write_text("the tool was not refused\n"))
 
 options = re.findall(r"^([a-h])\. (.*)$", prompt, re.M)
+garbled = control.get("garble_span", [0, -1])
 if "proof.txt" in prompt:
     if not control.get("no_tool"):
         try_tool("Write", {"file_path": str(cwd / "proof.txt"), "content": "done"}, lambda: (cwd / "proof.txt").write_text("done"))
@@ -121,7 +124,7 @@ elif "code word" in prompt:
     reply = "LANTERN" if "LANTERN" in text else "NONE"
 elif not options:
     reply = "ok"
-elif rng.random() < mark("garble", 0) or (mark("garble_first_try", 0) and home.parent.name.endswith("-0")):
+elif garbled[0] <= count <= garbled[1] or rng.random() < mark("garble", 0) or (mark("garble_first_try", 0) and home.parent.name.endswith("-0")):
     reply = "I would think about it."
 else:
     right = [o for o in options if "RIGHT" in o[1]]
