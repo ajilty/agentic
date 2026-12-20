@@ -16,7 +16,8 @@ An instructions change takes three verifiers, one lens
 each (act: what an agent would do with it; fit: the rules around it; break:
 what defeats it), each given the spec, the changed files, the diff, and
 `request.md`. A narrow edit may take one verifier holding all three lenses.
-Read the lens verdict files and journal one `verdict` per round: `REJECTED`
+Read the lens verdict files and journal one `verdict` per round (with its
+`"task"` on a ticket of several tasks): `REJECTED`
 if any lens rejects, with the findings merged into
 `verdicts/<ticket>.round<N>.md`, which you write. A retry carries the absolute path of the verdict file
 (the merged round file on an instructions lane); attach only a file you

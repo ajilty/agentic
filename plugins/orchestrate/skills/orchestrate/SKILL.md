@@ -86,7 +86,7 @@ Run these in order on every invocation:
    `references/sizing.md`. At T0 and T1 you name the targets and check that every
    task names its own; at T2 the planner names them and the spec wins.
 5. **Drive lanes.** Dispatch, read results from disk, route, count retries with
-   `ledger.sh retries <ticket>`. On every dispatch: journal `dispatched`
+   `ledger.sh retries <ticket> [task]`. On every dispatch: journal `dispatched`
    first, with a fresh `dispatch_id`, the `persona`, and its `model` and
    `effort`; pass `isolation: worktree` to an implementer; hand over only the
    artifact the persona needs and a result path under `tickets/<ticket>/`;
@@ -129,7 +129,7 @@ Run these in order on every invocation:
    to instructions (a skill, a persona brief, a hook message, an agent
    definition, operator preferences) takes three lens verifiers. A `REJECTED`
    goes to a fresh implementer once, with the verdict file's path
-   (`ledger.sh retries <ticket>`), then to the operator. The lens split,
+   (`ledger.sh retries <ticket> [task]`), then to the operator. The lens split,
    the merged round file and the next-round rules are in
    `references/review-rounds.md`; read it before the first verifier dispatch.
 7. **Land** on `APPROVED`, then `ledger.sh done <ticket>`. Push the lane's
