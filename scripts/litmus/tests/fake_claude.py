@@ -137,6 +137,8 @@ else:
         answer["unclear"] = rng.choice(murky) if murky and rng.random() < mark("murky_rate", 1) else ""
     if '"action": "none"' in prompt and (count <= control.get("nofit_first", 0) or (mark("nofit", 0) and rng.random() < mark("nofit", 0))):
         answer |= {"action": "none", "action_text": "Ask someone else  entirely"}
+    if '"reword"' in prompt:                 # asked how to word them: a fixed turn of phrase, also when it named nothing
+        answer["reword"] = "say plainly: " + (answer.get("unclear") or "nothing")
     reply = json.dumps(answer)
 
 print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": reply, "num_turns": 1,
