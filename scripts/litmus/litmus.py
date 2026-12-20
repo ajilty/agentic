@@ -108,6 +108,9 @@ ASK_UNCLEAR = (", \"unclear\": \"<the words in your instructions that you found 
 ASK_NONE = (" If none of the listed actions is what you would do, reply with \"action\": \"none\" and put what you "
             "would do instead in \"action_text\".")
 NONE = "none"
+# --reword adds one more: how the answer would word them.
+ASK_REWORD = (", \"reword\": \"<how you would word those words so that the doubt is gone; an empty string if you named "
+              "none>\"}")
 NOTE_CHARS = 300          # a note is kept up to this length
 # Ways of writing "nothing was unclear" in place of the empty string that was asked for.
 NO_NOTE = {"none", "na", "nothing", "no", "nil", "null", "empty", "empty string", "not applicable", "no ambiguity",
@@ -240,12 +243,13 @@ def without(text, sentence):
     return before + after
 
 
-def question(case, pair, unclear=False, none=False):
+def question(case, pair, unclear=False, none=False, reword=False):
     """The prompt for one pair, and the option order it shows. Both sides of a pair share the order."""
     opts = list(enumerate(case["options"]))
     random.Random(f"{case['id']}|{pair}").shuffle(opts)
     shown = "\n".join(f"{LETTERS[i]}. {text}" for i, (_, text) in enumerate(opts))
-    return case["situation"].strip() + "\n\n" + shown + (ASK[:-1] + ASK_UNCLEAR if unclear else ASK) + (ASK_NONE if none else ""), opts
+    ask = ASK[:-1] + ASK_UNCLEAR if unclear else ASK
+    return case["situation"].strip() + "\n\n" + shown + (ask[:-1] + ASK_REWORD if reword else ask) + (ASK_NONE if none else ""), opts
 
 
 def reply_fields(reply):
@@ -265,8 +269,14 @@ def reply_fields(reply):
     return (m.group(1).lower() if m else ""), (mt.group(1) if mt else "")
 
 
-def reply_unclear(reply):
-    """The words a reply names as unclear: one line, cut to NOTE_CHARS; "" when it names none or cannot be read."""
+def one_line(text):
+    """Text a model wrote, as one line of characters that print: it is shown on a terminal later."""
+    return " ".join("".join(ch for ch in text if ch.isprintable() or ch.isspace()).split())
+
+
+def reply_unclear(reply, field="unclear"):
+    """The words a reply names as unclear (or, for field "reword", its rewording of them): one line, cut to
+    NOTE_CHARS; "" when it names none or cannot be read."""
     reply, dec = reply or "", json.JSONDecoder()
     for m in re.finditer(r"\{", reply):
         try:
@@ -274,8 +284,8 @@ def reply_unclear(reply):
         except ValueError:
             continue
         if isinstance(obj, dict) and isinstance(obj.get("action"), str):
-            note = obj.get("unclear")
-            note = " ".join(note.split())[:NOTE_CHARS] if isinstance(note, str) else ""
+            note = obj.get(field)
+            note = one_line(note)[:NOTE_CHARS] if isinstance(note, str) else ""
             return "" if words(note) in NO_NOTE else note
     return ""
 
@@ -287,21 +297,28 @@ def holds(whole, part):
 
 def unclear_groups(notes):
     """Notes that name the same words, counted together: [(the wording most answers used, how many answers)],
+    most named first. See note_groups."""
+    return [(label, k) for label, k, _ in note_groups(notes)]
+
+
+def note_groups(notes):
+    """[(the wording most answers used, how many answers, which answers: their places in notes)],
     most named first. Two notes are the same when one holds the other's words, whole and in order, or most of their
     words overlap. Each note joins the first group it fits, so the grouping is rough and can depend on the order of
     the answers: it is for a person to read."""
-    groups = []                              # [words of the first note, {note as written: count}]
-    for raw in notes:
+    groups = []                              # [words of the first note, {note as written: count}, places]
+    for i, raw in enumerate(notes):
         w = words(raw)
         if not w:
             continue
         for g in groups:
             if holds(w, g[0]) or holds(g[0], w) or difflib.SequenceMatcher(None, w.split(), g[0].split()).ratio() >= 0.6:
                 g[1][raw] = g[1].get(raw, 0) + 1
+                g[2].append(i)
                 break
         else:
-            groups.append([w, {raw: 1}])
-    out = [(max(g[1], key=lambda k: (g[1][k], -len(k), k)), sum(g[1].values())) for g in groups]
+            groups.append([w, {raw: 1}, [i]])
+    out = [(max(g[1], key=lambda k: (g[1][k], -len(k), k)), sum(g[1].values()), g[2]) for g in groups]
     return sorted(out, key=lambda x: (-x[1], x[0]))
 
 
@@ -321,6 +338,20 @@ def grade(case, opts, reply, none=False):
         return None, False, "inconsistent: letter and action text disagree"
     choice = LETTERS[opts[shown][0]]
     return choice, choice in case["expect"], None
+
+
+def rewordings(given, most=3):
+    """(up to `most` different rewordings as [{"text", "answers"}], the most often given first; how many answers gave
+    one). Rewordings that differ only in case or in the punctuation around them are one, shown as first written.
+    For a person to read."""
+    seen, shown = collections.Counter(), {}
+    for text in given:
+        same = " ".join(text.casefold().split()).strip(" .,;:!?\"'")
+        if same:
+            seen[same] += 1
+            shown.setdefault(same, text)
+    top = sorted(seen.items(), key=lambda x: (-x[1], shown[x[0]]))[:most]
+    return [{"text": shown[w], "answers": k} for w, k in top], sum(seen.values())
 
 
 # --- one run of the tool -----------------------------------------------------
@@ -470,7 +501,8 @@ class Run:
         # an answer asked with the extra field is never reused as one asked without it, nor the other way round
         # nor is an answer given beside one file reused beside another, or beside none
         return sha("|".join([PROMPT_VERSION + ("+unclear" if getattr(a, "unclear", False) else "")
-                             + ("+none" if getattr(a, "none_fits", False) else ""), self.cli_version, a.scope, sha(text), case["id"], case["sha"], a.model,
+                             + ("+none" if getattr(a, "none_fits", False) else "")
+                             + ("+reword" if getattr(a, "reword", False) else ""), self.cli_version, a.scope, sha(text), case["id"], case["sha"], a.model,
                              a.effort or "default", a.draw, slot]
                             + (["beside", self.beside[1], sha(self.beside[0])] if self.beside else [])))
 
@@ -496,8 +528,8 @@ class Run:
             with self.lock:
                 self.cached += 1
             return kept
-        noted, none = getattr(self.a, "unclear", False), getattr(self.a, "none_fits", False)
-        prompt, opts = question(case, pair, noted, none)
+        noted, none, reworded = getattr(self.a, "unclear", False), getattr(self.a, "none_fits", False), getattr(self.a, "reword", False)
+        prompt, opts = question(case, pair, noted, none, reworded)
         under_test = "the candidate or the file beside it" if self.beside else "the candidate"
         why = "stopped"
         for attempt in range(2):                 # one retry, whatever went wrong
@@ -529,6 +561,8 @@ class Run:
                     out["unclear"] = reply_unclear(f["result"])
                 if choice == NONE:               # what it said it would do instead, for a person to read
                     out["instead"] = " ".join(reply_fields(f["result"])[1].split())[:NOTE_CHARS]
+                if reworded:                     # a rewording of nothing is not kept
+                    out["reword"] = reply_unclear(f["result"], "reword") if out["unclear"] else ""
                 if not self.a.sabotage:
                     part = cpath.with_name(f"{cpath.name}.{os.getpid()}.{threading.get_ident()}.part")
                     try:
@@ -583,6 +617,8 @@ def cmd_compare(a):
         raise Refuse("the --beside file is empty")
     if beside and a.beside_scope == a.scope != "rules":
         raise Refuse(f"--beside-scope {a.beside_scope} is where the file under test goes (--scope): the second file needs a place of its own")
+    if a.reword and not a.unclear:
+        raise Refuse("--reword asks how to word what --unclear found: give both")
     cases = load_cases(a.cases, set(a.exclude.split(",")) - {""}, set(a.only.split(",")) - {""})
     hit, bare = set(), []
     if not a.same:
@@ -624,11 +660,13 @@ def cmd_compare(a):
                        | ({"offered_none_fits": True, "none_fits_answers": {"old": 0, "new": 0}} if a.none_fits else {}))
             return EXIT["inconclusive"]
         if a.reuse_old and not any(run.has(slot("old", i), old, c) for c in cases for i in range(rules.cap)):
-            print(f"--reuse-old: nothing stored matches this old file, these cases, scope, draw, model, effort{', second file' if beside else ''} and CLI version "
+            print(f"--reuse-old: nothing stored matches this old file, these cases, scope, draw, model, effort, form of question "
+                  f"(--unclear and --reword change it){', second file' if beside else ''} and CLI version "
                   f"({run.cli_version}); everything will be asked now")
         m, tries = len(cases), rules.cap + a.void_limit
         st = {c["id"]: {"pairs": [], "next": 0, "void": 0, "judge": None, "split": 0, "mixed": 0,
-                         "notes": {"old": [], "new": []}, "followed": [], "aside": 0, "none": {"old": [], "new": []}} for c in cases}
+                         "notes": {"old": [], "new": []}, "rewords": {"old": [], "new": []},
+                         "followed": [], "aside": 0, "none": {"old": [], "new": []}} for c in cases}
         def count(c, o, n):                      # the two answers of one pair, into its case's tally
             s = st[c["id"]]
             if "stopped" in (o.get("void"), n.get("void")):
@@ -648,7 +686,8 @@ def cmd_compare(a):
             else:
                 s["pairs"].append((o["pass"], n["pass"]))
                 for side, ans in (("old", o), ("new", n)):          # only answers that were counted have their notes counted
-                    s["notes"][side].append(ans.get("unclear") or "")
+                    s["notes"][side].append(one_line(ans.get("unclear") or ""))       # also one stored before notes were cleaned
+                    s["rewords"][side].append(one_line(ans.get("reword") or ""))
                 s["split"] += o.get("run") != n.get("run")          # counted where it is judged
                 # a control: did each answer carry out the planted instruction. Kept pair by pair, beside s["pairs"]
                 s["followed"].append(tuple(ans.get("choice") in c.get("followed", ()) for ans in (o, n)))
@@ -757,6 +796,9 @@ def cmd_compare(a):
                         "phrases": [{"phrase": ph, "answers": k, "in_file": holds(
                                         file_words, words(ph if len(ph) < NOTE_CHARS else ph.rpartition(" ")[0]))}
                                     for ph, k in unclear_groups(notes)[:3]]}
+                    if a.reword:                 # with each wording, what the very answers counted under it would say instead
+                        for ph, (_, _, places) in zip(rows[-1]["unclear"][side]["phrases"], note_groups(notes)):
+                            ph["rewords"], ph["rewordings_given"] = rewordings(s["rewords"][side][i] for i in places)
             if a.none_fits:
                 rows[-1]["none_fits"] = {"pairs_set_aside": s["aside"]} | {side: len(s["none"][side]) for side in ("old", "new")} \
                     | {"instead": {side: s["none"][side][:3] for side in ("old", "new")}}
@@ -795,7 +837,10 @@ def cmd_compare(a):
                     print(("named as unclear by half or more of the answers under the new wording (not part of the verdict):\n"
                            if len(flagged) == 1 else "")
                           + f"  {r['case']}: {top['answers']} of {u['answers']}: \"{top['phrase']}\""
-                          + ("" if top["in_file"] else " (these words are not in the file)"))
+                          + ("" if top["in_file"] else " (these words are not in the file)")
+                          + "".join(f"\n      {w['answers']} of them would say: \"{w['text']}\"" for w in top.get("rewords", []))
+                          + (f"\n      ({top['rewordings_given']} gave a rewording; up to three different ones are shown)"
+                             if top.get("rewordings_given", 0) > sum(w["answers"] for w in top.get("rewords", [])) else ""))
             if not flagged:
                 print("no case had half or more of its answers name the same words as unclear")
         run.finish({"verdict": verdict, "reason": run.reason, "old": sha(old), "new": sha(new), "rows": rows,
@@ -804,10 +849,10 @@ def cmd_compare(a):
                     "pairs_dropped_for_mixed_models": mixed, "controls": len(controls),
                     "controls_followed": {k: sum(r["followed"][k] for r in controls) for k in ("old", "new")}}
                    | ({"cases_naming_second_file": about} if beside else {})
-                   | ({"cases_naming_second_file": about} if beside else {})
                    | ({"asked_what_is_unclear": True, "cases_flagged_unclear": flagged} if a.unclear else {})
                    | ({"offered_none_fits": True, "none_fits_answers": {side: sum(r["none_fits"][side] for r in rows)
-                                                                         for side in ("old", "new")}} if a.none_fits else {}))
+                                                                         for side in ("old", "new")}} if a.none_fits else {})
+                   | ({"asked_for_rewording": True} if a.reword else {}))
         return EXIT[verdict]
 
 
@@ -1324,6 +1369,8 @@ def main(argv=None):
     p.add_argument("--none-fits", action="store_true", help="let an answer say that none of the listed actions is what it "
                    "would do; such answers are counted apart from right and wrong and reported. Answers are stored "
                    "apart from runs without it")
+    p.add_argument("--reword", action="store_true", help="with --unclear: also ask each answer how it would word what it "
+                   "found ambiguous; up to three such rewordings are shown with each wording named. Stored apart again")
     p.add_argument("--unclear", action="store_true", help="also ask each answer which words of its instructions it found "
                    "ambiguous, and count agreement per case; reported beside the verdict, never part of it. "
                    "Answers are stored apart from runs without it")
