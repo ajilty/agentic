@@ -150,7 +150,7 @@ quality-and-coverage tool, not a thinking substitute.
 
 **The retry budget is derived, never held.** A `REJECTED` verdict sends the work
 back to the Implementer once, then to a human. That "once" is enforced by
-*counting `REJECTED` events in the ledger* (`ledger.sh retries <ticket>`), not by
+*counting `REJECTED` events in the ledger* (`ledger.sh retries <ticket> [task]`), not by
 a counter in the router's context. This is the difference between a no-loop
 guarantee that survives compaction and one that quietly resets when the window is
 summarized.

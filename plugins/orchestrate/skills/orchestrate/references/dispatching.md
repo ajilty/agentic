@@ -5,6 +5,17 @@ its craft guide; add none.
 
 - **Journal row.** A troubleshooter journals as `researcher`; a researcher's
   row adds a ticket-unique `slug`, a lens verifier's its `lens`.
+- **Name the task on a ticket of several.** When a ticket's spec has more
+  than one task, every `dispatched` row carries `"task":"<its name in the
+  spec>"`, a verifier's as much as a writer's. A return or verdict row with
+  that dispatch id inherits the task; a verdict row you write with no
+  dispatch id (the one row for a round of lens verifiers) carries `"task"`
+  itself. The retry budget is then counted per task: `ledger.sh retries
+  <ticket> <task>`. A rejection that resolves to no task counts toward none.
+- **A helper you stop still gets its closing row.** When you stop a helper
+  before it returned (hung, superseded, the session winding down), run
+  `ledger.sh stopped <ticket> <dispatch_id> "<why>"`. Its dispatch otherwise
+  stays open on the board for good.
 - **Isolate writers.** Several implementers may run at once, each in its own
   tree. Without native
   isolation, run `git worktree add -b orchestrate/<ticket>

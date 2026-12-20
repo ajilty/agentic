@@ -4,7 +4,8 @@
 # them back on resume. No deps beyond coreutils/awk/git.
 #
 #   ledger.sh append '<json-object>'   # one event line (write-ahead before dispatch)
-#   ledger.sh retries <ticket>         # COUNT of outcome REJECTED verdict rows (one per round; no-loop budget, derived)
+#   ledger.sh retries <ticket> [task]  # COUNT of outcome REJECTED verdict rows (one per round; no-loop budget, derived), of one task when named
+#   ledger.sh stopped <t> <id> [note]  # the closing row of a helper the router stopped before it returned
 #   ledger.sh reground                 # reconstruct open lanes; reconcile vs this run's git worktrees
 #                                       # first archives run-state files no current version reads (0.8.x leases/, active-writer.json)
 #                                       # exit 0 = report (act on it), exit 3 = lane worktree the board lost -> HALT
@@ -39,6 +40,105 @@ page_nudge() {
   case "$1" in dispatched|returned|verdict|fork|decision|lane|done) ;; *) return 0 ;; esac
   case "${2:-}" in status-page) return 0 ;; esac
   page_on && echo "ledger.sh: progress page is on for this goal; refresh it before this turn ends (/orchestrate:status, or references/status-page-rules.md)" >&2
+  return 0
+}
+
+# Outcome REJECTED rounds of a ticket (0.9.10): all of them, those of one task, or with a
+# third argument one "task=count" list of every task its rows name. A verdict row's task
+# is its own "task" or, without one, the task on the dispatched row sharing its
+# dispatch_id, so naming the task once, on the dispatch, is enough. Plan-mode verdicts
+# judge the spec and spend no retry. Field-order independent, like every board read here.
+rejects() {
+  [ -f "$LEDGER" ] || { [ -n "${3-}" ] || echo 0; return 0; }
+  LT="$1" LK="${2-}" LALL="${3-}" awk '
+    function f(k,   m) { if (match($0, "\"" k "\":\"[^\"]*\"")) { m = substr($0, RSTART, RLENGTH); sub("^\"" k "\":\"", "", m); sub("\"$", "", m); return m } return "" }
+    f("ticket") != ENVIRON["LT"] { next }
+    { e = f("event"); id = f("dispatch_id"); k = f("task") }
+    e == "dispatched" && id != "" && k != "" { dt[id] = k }
+    index($0, "\"verdict\":\"REJECTED\"") && !index($0, "\"mode\":\"plan\"") {
+      if (k == "" && (id in dt)) k = dt[id]
+      n++; if (k != "") { if (!(k in c)) ord[++nk] = k; c[k]++ }
+    }
+    END {
+      if (ENVIRON["LALL"] != "") { for (i = 1; i <= nk; i++) printf "%s%s=%d", (i > 1 ? " " : ""), ord[i], c[ord[i]]; if (nk) print "" }
+      else if (ENVIRON["LK"] != "") print c[ENVIRON["LK"]] + 0
+      else print n + 0
+    }' "$LEDGER"
+}
+# True when any dispatched row of the ticket names a task: its budget is then per task.
+names_tasks() {
+  [ -f "$LEDGER" ] && LT="$1" awk '
+    function f(k,   m) { if (match($0, "\"" k "\":\"[^\"]*\"")) { m = substr($0, RSTART, RLENGTH); sub("^\"" k "\":\"", "", m); sub("\"$", "", m); return m } return "" }
+    f("ticket") == ENVIRON["LT"] && f("event") == "dispatched" && f("task") != "" { y = 1; exit }
+    END { exit y ? 0 : 1 }' "$LEDGER"
+}
+# A name from the board, made safe to show: the same mask `leftovers` uses.
+shown() { printf '%s' "$1" | LC_ALL=C tr '\000-\037\177;&|<>()$`\\"'"'"'*?[]{}!#~^' '?'; }
+# Close-out nudge (0.9.10). Measured 2026-12-19/20 over 133 dispatches of one real run:
+# 2 lanes closed against 20 approved outcomes, and none of 38 writer dispatches named the
+# round it replaced, so `leftovers` could call almost nothing finished; one ticket of many
+# tasks took 23 rejections because the budget was counted per ticket or not at all. The
+# outcome verdict row is the write the router always makes, so the reminder of what the
+# next row owes rides it, on stderr, like the page nudge. It never changes the row.
+verdict_nudge() {
+  local line="$1" t v k id n br more out
+  case "$line" in *'"mode":"plan"'*) return 0 ;; esac
+  t="$(val "$line" ticket)"; v="$(val "$line" verdict)"; [ -n "$t" ] || return 0
+  case "$v" in
+    APPROVED) echo "ledger.sh: $(shown "$t") approved; once all of it has landed or been handed over, close the lane: ledger.sh done <ticket>" >&2 ;;
+    REJECTED)
+      k="$(val "$line" task)"; id="$(val "$line" dispatch_id)"
+      # this row's task, and the branch the rejected round returned: the latest writer
+      # return of the ticket, or of this task. On a ticket whose rows name tasks, a
+      # verdict with no task names no branch: which round it judged would be a guess.
+      out="$(LT="$t" LK="$k" LID="$id" awk '
+        function f(k,   m) { if (match($0, "\"" k "\":\"[^\"]*\"")) { m = substr($0, RSTART, RLENGTH); sub("^\"" k "\":\"", "", m); sub("\"$", "", m); return m } return "" }
+        f("ticket") != ENVIRON["LT"] { next }
+        { e = f("event"); id = f("dispatch_id"); k = f("task"); b = f("branch") }
+        e == "dispatched" && id != "" && k != "" { dt[id] = k; tasks = 1 }
+        e == "returned" && b != "" { if (k == "" && (id in dt)) k = dt[id]; last[k] = b; any = b }
+        END { K = ENVIRON["LK"]; if (K == "" && (ENVIRON["LID"] in dt)) K = dt[ENVIRON["LID"]]
+              if (K != "") { print K; print last[K] } else { print ""; print (tasks ? "" : any) } }' "$LEDGER")"
+      k="$(printf '%s\n' "$out" | sed -n 1p)"; br="$(printf '%s\n' "$out" | sed -n 2p)"
+      if [ -z "$k" ] && names_tasks "$t"; then
+        echo "ledger.sh: $(shown "$t") rejected, but dispatches of this ticket name tasks and this verdict names none (its own \"task\", or a dispatch_id whose dispatched row has one), so it counts toward no task's budget. A fix round's dispatched row carries \"replaces\":\"<the branch of the round it takes over from>\" and its \"task\" (references/dispatching.md)" >&2
+        return 0
+      fi
+      n="$(rejects "$t" "$k")"
+      if [ "$n" -ge 2 ]; then more="the one retry is spent, so this goes to the operator, not to another writer, unless they said otherwise"
+      else more="one retry is left"; fi
+      echo "ledger.sh: $(shown "$t")${k:+ task $(shown "$k")} rejected, round $n: $more. A fix round's dispatched row carries \"replaces\":\"$( [ -n "$br" ] && shown "$br" || echo '<the branch of the round it takes over from>')\"${k:+ and \"task\":\"$(shown "$k")\"} (references/dispatching.md)" >&2
+ ;;
+  esac
+  return 0
+}
+
+# The same catch at the dispatch row itself (0.9.10): a writer sent again after an outcome
+# REJECTED, on a row that names no round it replaces. The row is written and stays; the
+# reminder comes before the helper starts, so the branch can still go into its brief.
+dispatch_nudge() {
+  local line="$1" t k br
+  t="$(val "$line" ticket)"; k="$(val "$line" task)"; [ -n "$t" ] || return 0
+  # a writer or verifier row with no task, on a ticket whose earlier dispatches name
+  # tasks: its rejections would count toward no task. Which task it is would be a guess.
+  if [ -z "$k" ]; then
+    case "$line" in *'"persona":"implementer"'*|*'"persona":"verifier"'*) ;; *) return 0 ;; esac
+    ! names_tasks "$t" || { echo "ledger.sh: this dispatched row of $(shown "$t") names no \"task\" and earlier dispatches of the ticket do, so its return and verdict count toward no task's budget; put \"task\" on the verdict row you write for it (references/dispatching.md)" >&2; return 0; }
+  fi
+  case "$line" in *'"persona":"implementer"'*) ;; *) return 0 ;; esac
+  case "$line" in *'"replaces":'*) return 0 ;; esac
+  # the branch the latest writer return of this ticket (or task) left, when the latest
+  # outcome verdict after it is REJECTED and no later dispatch already replaces it
+  br="$(LT="$t" LK="$k" awk '
+    function f(k,   m) { if (match($0, "\"" k "\":\"[^\"]*\"")) { m = substr($0, RSTART, RLENGTH); sub("^\"" k "\":\"", "", m); sub("\"$", "", m); return m } return "" }
+    f("ticket") != ENVIRON["LT"] { next }
+    { e = f("event"); id = f("dispatch_id"); k = f("task"); if (k == "" && (id in dt)) k = dt[id] }
+    e == "dispatched" { if (id != "" && k != "") dt[id] = k; r = f("replaces"); if (r != "") rep[r] = 1; next }
+    k != ENVIRON["LK"] { next }
+    e == "returned" && f("branch") != "" { b = f("branch"); v = "" }
+    e == "verdict" && !index($0, "\"mode\":\"plan\"") { v = f("verdict") }
+    END { if (b != "" && v == "REJECTED" && !(b in rep)) print b }' "$LEDGER")"
+  [ -z "$br" ] || echo "ledger.sh: this writer dispatch of $(shown "$t")${k:+ task $(shown "$k")} follows a rejection and its row names no \"replaces\". If it takes over from $(shown "$br"), put that branch in its brief before it starts, or it begins without the earlier commits; and with no \"replaces\" on a dispatched row, leftovers will never call that round's tree finished (references/dispatching.md)" >&2
   return 0
 }
 
@@ -103,15 +203,42 @@ case "$cmd" in
       *) echo "ledger.sh append: WARNING goal event without a \"note\" field: reground's goal anchor reads note; use: ledger.sh goal '<note>' [spec] [base]" >&2 ;;
     esac; fi
     printf '%s\n' "$line" >> "$LEDGER"
+    [ "$ev" != verdict ] || verdict_nudge "$line"
+    [ "$ev" != dispatched ] || dispatch_nudge "$line"
     page_nudge "$ev" "$(val "$line" fork_id)" ;;
 
-  retries)   # derived, never held: compaction can't corrupt a disk count
-    t="${1:?ticket}"; [ -f "$LEDGER" ] || { echo 0; exit 0; }
-    # Field-order independent: a hand-appended line may put verdict before ticket. A
-    # plan-mode verdict ("mode":"plan") judges the spec, not the implementer's work, so it
-    # spends no implementer retry. Three-lens rounds journal ONE verdict row per round.
-    grep -F "\"ticket\":\"$t\"" "$LEDGER" | grep -F '"verdict":"REJECTED"' | grep -vcF '"mode":"plan"' || true ;;
-
+  retries)   # derived, never held: compaction can't corrupt a disk count. `retries <ticket>`
+             # counts every outcome REJECTED round of the ticket; `retries <ticket> <task>`
+             # those of one task (see rejects above). Three-lens rounds journal ONE verdict
+             # row per round. Stdout is the number alone; when the ticket's rows name tasks
+             # and none was asked for, stderr says the budget is per task and lists them.
+    t="${1:?ticket}"; k="${2-}"
+    rejects "$t" "$k"
+    if [ -z "$k" ] && names_tasks "$t"; then per="$(rejects "$t" "" all)"
+      echo "ledger.sh retries: dispatches of this ticket name tasks, and the budget is per task: ${per:+$(shown "$per") }(ledger.sh retries <ticket> <task>; a rejection naming no task counts toward none)" >&2
+    fi ;;
+  stopped)   # the closing row of a helper the router stopped before it returned:
+             # `ledger.sh stopped <ticket> <dispatch_id> [note]`. Without it the dispatch stays
+             # open on the board for good (measured 2026-12-20: four writers stopped by their
+             # router, no row). Writes a `returned` row with status STOPPED, the persona ("-"
+             # when the dispatch named none) and task of the dispatch it closes; refuses an id the board never dispatched or
+             # one that already returned, so a mistyped id closes nothing.
+    tk="${1:?ticket}"; did="${2:?dispatch_id}"; note="${3-}"
+    [ -f "$LEDGER" ] || { echo "ledger.sh stopped: no board here; nothing written" >&2; exit 2; }
+    out="$(LT="$tk" LID="$did" awk '
+      function f(k,   m) { if (match($0, "\"" k "\":\"[^\"]*\"")) { m = substr($0, RSTART, RLENGTH); sub("^\"" k "\":\"", "", m); sub("\"$", "", m); return m } return "" }
+      f("ticket") != ENVIRON["LT"] || f("dispatch_id") != ENVIRON["LID"] { next }
+      { e = f("event") }
+      e == "dispatched" { d = 1; p = f("persona"); k = f("task") }
+      e == "returned" || e == "verdict" { r = 1 }
+      END { if (p !~ /^[a-z]+$/) p = "-"; print (d ? 1 : 0) " " (r ? 1 : 0) " " p; print k }' "$LEDGER")"
+    k="$(printf '%s\n' "$out" | sed -n 2p)"; read -r sd sr sp <<< "$(printf '%s\n' "$out" | sed -n 1p)"
+    [ "${sd:-0}" = 1 ] || { echo "ledger.sh stopped: the board has no dispatched row for that ticket and dispatch_id; nothing written" >&2; exit 2; }
+    [ "${sr:-0}" = 0 ] || { echo "ledger.sh stopped: that dispatch already has a returned or verdict row; nothing written" >&2; exit 1; }
+    printf '{"ts":"%s","ticket":"%s","event":"returned","persona":"%s","dispatch_id":"%s","status":"STOPPED"%s%s}\n' \
+      "$(date -u +%FT%TZ)" "$(jtext "$tk")" "${sp:--}" "$(jtext "$did")" \
+      "$( [ -z "$k" ] || printf ',"task":"%s"' "$(jtext "$k")")" "$( [ -z "$note" ] || printf ',"note":"%s"' "$(jtext "$note")")" >> "$LEDGER"
+    page_nudge returned ;;
   metrics)   # metrics (SKILL.md "Ledger"), derived by replaying the ledger (no separate sink). Optional
              # ticket filter. Emits key=val pairs; splits healthy escalations (forks/
              # decisions) from friction (rejects + oracle-inconsistencies + lease-conflicts).
@@ -235,12 +362,12 @@ case "$cmd" in
         b = f("branch"); if (b != "" && e ~ /^(dispatched|returned|lane)$/) print "B|" b "|" t
         if (!(t in seen)) { seen[t] = 1; order[++n] = t }
         if (e == "dispatched") disp[t] = 1
-        last[t] = e "|" f("persona") "|" b "|" f("slug") "|" f("verdict") "|" f("state") "|" f("mode")
+        last[t] = e "|" f("persona") "|" b "|" f("slug") "|" f("verdict") "|" f("state") "|" f("mode") "|" (f("status") == "STOPPED" ? "STOPPED" : "")
       }
       END { for (i = 1; i <= n; i++) { t = order[i]; print "T|" t "|" ((t in disp) ? 1 : 0) "|" last[t] } }' "$LEDGER")"
     ambiguous=0; printed=0; tickets=""
     # (a) ledger intent: every ticket whose lane is not closed, by its last event
-    while IFS='|' read -r kind t hasd ev persona branch slug verdict state mode; do
+    while IFS='|' read -r kind t hasd ev persona branch slug verdict state mode status; do
       [ "$kind" = T ] || continue
       tickets="$tickets $t"
       [ "$t" = intake ] && continue          # pre-ticket clarify rows are not a lane
@@ -269,7 +396,9 @@ case "$cmd" in
                 echo "OPEN READONLY  ticket=$t persona=${persona:-?} slug=${slug:-?} -> re-dispatch (no result on disk${slug:+: $art})"
               fi ;;
           esac ;;
-        returned) echo "OPEN LANE     ticket=$t last=returned persona=${persona:-?} -> route its result (a writer's goes to the verifier)" ;;
+        returned)
+          if [ "${status:-}" = STOPPED ]; then echo "OPEN LANE     ticket=$t last=returned:STOPPED persona=${persona:-?} -> you stopped it before it finished; dispatch it again or close the lane"
+          else echo "OPEN LANE     ticket=$t last=returned persona=${persona:-?} -> route its result (a writer's goes to the verifier)"; fi ;;
         verdict)
           if [ "$mode" = plan ]; then
             case "$verdict" in
@@ -800,5 +929,5 @@ case "$cmd" in
     fi
     exit "$bad" ;;
 
-  *) echo "usage: ledger.sh {core|brief|rules <name>|append '<json>'|retries <ticket>|reground|leftovers|result <ticket> <dispatch_id> <file>|metrics [ticket]|feedback <note>|conformance <event[:detail]>...|clarify <skill> [ticket]|decision <ticket> <fork_id> [adr] [note]|goal <note> [spec] [base] [main_model]|done <ticket>}" >&2; exit 64 ;;
+  *) echo "usage: ledger.sh {core|brief|rules <name>|append '<json>'|retries <ticket> [task]|stopped <ticket> <dispatch_id> [note]|reground|leftovers|result <ticket> <dispatch_id> <file>|metrics [ticket]|feedback <note>|conformance <event[:detail]>...|clarify <skill> [ticket]|decision <ticket> <fork_id> [adr] [note]|goal <note> [spec] [base] [main_model]|done <ticket>}" >&2; exit 64 ;;
 esac
