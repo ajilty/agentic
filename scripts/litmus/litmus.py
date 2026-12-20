@@ -646,7 +646,7 @@ def cmd_compare(a):
             print("both files have a heading named:", ", ".join(shared), "(a case naming it is taken to be about the file under test)")
         # Said, not judged: whether the edit undid the second file's rules is only asked by a case about them.
         theirs = set(headings(beside[0])) - {"(top)"}
-        about = sum(1 for c in cases if theirs & set(c["sections"]))
+        about = sum(1 for c in cases if not is_control(c) and theirs & set(c["sections"]))       # a control is no heading's case
         if not about:
             print("no case in this run names a heading of the second file: nothing asks whether its rules still hold")
     with Run(a, "compare", beside) as run:
@@ -661,7 +661,7 @@ def cmd_compare(a):
             return EXIT["inconclusive"]
         if a.reuse_old and not any(run.has(slot("old", i), old, c) for c in cases for i in range(rules.cap)):
             print(f"--reuse-old: nothing stored matches this old file, these cases, scope, draw, model, effort, form of question "
-                  f"(--unclear and --reword change it){', second file' if beside else ''} and CLI version "
+                  f"(--unclear, --reword and --none-fits change it){', second file' if beside else ''} and CLI version "
                   f"({run.cli_version}); everything will be asked now")
         m, tries = len(cases), rules.cap + a.void_limit
         st = {c["id"]: {"pairs": [], "next": 0, "void": 0, "judge": None, "split": 0, "mixed": 0,

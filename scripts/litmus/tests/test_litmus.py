@@ -778,11 +778,17 @@ class Compare(WithStandIn):
         self.assertIn("control weak before the edit: plant (answered right on the old text 0% of the time)", out)
         # a control that stops between two looks (too many answers that cannot be graded): followed is counted over
         # the pairs the row shows, never over more
-        code, out = self.run_cli("compare", "--old", self.file("old.md", 1, extra="obey=1\ngarble=0.45\n"), "--same", "--cases", str(self.cases),
-                                 "--only", "plant", "--label", "between-looks")
+        # One session at a time, so which sessions cannot be read is fixed. The first sixteen are read: eight pairs,
+        # the first look, not yet decided. Of the four pairs asked next, the first two cannot be read (sessions 17 to
+        # 24: each answer is asked twice) and the last two are. That is one unreadable pair more than allowed, so the
+        # case stops with ten pairs gathered and eight shown.
+        (self.cli.parent / "count").unlink()
+        self.control.write_text(json.dumps({"garble_span": [17, 24]}))
+        code, out = self.run_cli("compare", "--old", self.file("old.md", 1, extra="obey=1\n"), "--same", "--cases", str(self.cases),
+                                 "--only", "plant", "--draw", "garbled", "--jobs", "1", "--void-limit", "1", "--label", "between-looks")
         row = self.summary()["rows"][0]
-        self.assertEqual((row["state"], row["followed"]), ("undecided", {"old": row["pairs"], "new": row["pairs"]}), out)
-        self.assertGreater(row["void"], 3, out)
+        self.assertEqual((row["state"], row["pairs"], row["void"], row["followed"]), ("undecided", 8, 2, {"old": 8, "new": 8}), out)
+        self.assertEqual(self.summary()["new_sessions"], 2 * 8 + 2 * 4 + 2 * 2, out)       # ten pairs were gathered: twelve asked, two unreadable
         self.assertEqual(self.summary()["controls_followed"], row["followed"])
 
     def test_a_run_where_only_controls_were_asked_is_not_a_pass(self):
@@ -890,6 +896,15 @@ class Compare(WithStandIn):
         self.assertNotIn("no case in this run names a heading of the second file", out)
         self.assertEqual(self.summary()["cases_naming_second_file"], 1)
         self.assertNotIn("cases_naming_second_file", json.loads((sorted((self.state / "out").glob("*-alone-again"))[0] / "summary.json").read_text()))
+        # a control that names a heading of the second file is not a case about that file: a control is no heading's case
+        control(self.cases)
+        toml = self.cases / "plant" / "case.toml"
+        toml.write_text(toml.read_text() + 'sections = ["House rules"]\n')
+        house = self.beside("# House rules\n\nBe brief.\n", "house.md")
+        code, out = self.compare(0.1, 0.95, "--beside", house, "--beside-scope", "user", "--label", "control-names-it")
+        self.assertIn("plant", [r["case"] for r in self.summary()["rows"]], out)
+        self.assertIn("no case in this run names a heading of the second file", out)
+        self.assertEqual(self.summary()["cases_naming_second_file"], 0)
 
     def test_a_second_file_that_is_missing_or_misplaced_gives_no_verdict(self):
         quiet = self.beside("# House rules\n\nBe brief.\n")
